@@ -162,14 +162,15 @@ HTTPS на порту 443 по IPv4. Есть два варианта.
    APP_BIND=192.168.1.60
    APP_PORT=38086
    DOMAIN=tg.myrouter.keenetic.pro
-   MCP_ALLOWED_HOSTS=tg.myrouter.keenetic.pro,192.168.1.60:38086
-   MCP_API_KEY=<python3 -c "import secrets; print(secrets.token_urlsafe(32))">
+   MCP_ALLOWED_HOSTS=tg.myrouter.keenetic.pro,192.168.1.60,192.168.1.60:38086
+   MCP_API_KEY=<python3 -c "import secrets; print(secrets.token_hex(32))">
    ```
 
    `APP_BIND` - LAN-адрес сервера, `APP_PORT` - свободный порт на нём. `COMPOSE_FILE` подключает
    `docker-compose.proxy.yml`, поэтому обычный `docker compose up -d --build` публикует приложение на
    `APP_BIND:APP_PORT` и не запускает Caddy (он переведён в профиль `caddy`). В `MCP_ALLOWED_HOSTS` есть и имя
-   KeenDNS, и `APP_BIND:APP_PORT` на случай, если прокси роутера передаёт внутренний `Host`. Иначе SDK ответит 421.
+   KeenDNS, и внутренний адрес: веб-приложение KeenDNS (проверено) передаёт `Host: <APP_BIND>` без порта.
+   Без него SDK ответит 421 `Invalid Host header`.
    `MCP_API_KEY` нужен, потому что путь запроса с секретом может попасть в журнал роутера, а заголовок туда не
    попадает.
 3. Проверьте из домашней сети: `curl -s -o /dev/null -w '%{http_code}\n' http://192.168.1.60:38086/` должен
