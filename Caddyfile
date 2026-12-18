@@ -1,0 +1,18 @@
+{
+	# Error entries (e.g. 502 while the app restarts) contain the request URI with the secret.
+	log {
+		exclude http.log.error
+	}
+}
+
+{$DOMAIN} {
+	# Access log is intentionally not enabled: the request path contains the secret.
+
+	# Optional: only Anthropic connector egress IPs. MCP Inspector from other hosts stops working.
+	# @not_anthropic not remote_ip 160.79.104.0/21 153.61.216.0/21
+	# respond @not_anthropic 404
+
+	reverse_proxy app:8000 {
+		flush_interval -1
+	}
+}

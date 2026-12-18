@@ -1,0 +1,95 @@
+import asyncio
+
+import pytest
+from conftest import ALICE_ID, DEV_ID, FAMILY_ID, NEWS_ID, FakeTelegramClient, Harness, make_harness
+from mcp.server.mcpserver.exceptions import ToolError
+
+ALLOWED = f"{ALICE_ID},{DEV_ID}"
+
+
+@pytest.fixture
+def limited() -> Harness:
+    return make_harness(ALLOWED_CHATS=ALLOWED)
+
+
+async def test_list_dialogs_shows_only_allowed(limited: Harness) -> None:
+    data = await limited.call("list_dialogs")
+    assert {d["id"] for d in data["dialogs"]} == {ALICE_ID, DEV_ID}
+    unread = await limited.call("list_dialogs", unread_only=True)
+    assert {d["id"] for d in unread["dialogs"]} == {ALICE_ID, DEV_ID}
+
+
+@pytest.mark.parametrize("tool", ["get_messages", "get_chat_info"])
+async def test_chat_tools_refuse_foreign_chat_without_touching_telegram(limited: Harness, tool: str) -> None:
+    with pytest.raises(ToolError, match="ALLOWED_CHATS"):
+        await limited.call(tool, chat_id=NEWS_ID)
+    assert limited.client.calls == []
+
+
+async def test_chat_tools_work_for_allowed_chat(limited: Harness) -> None:
+    messages = await limited.call("get_messages", chat_id=DEV_ID, limit=1)
+    assert messages["chat"]["id"] == DEV_ID
+    info = await limited.call("get_chat_info", chat_id=ALICE_ID)
+    assert info["chat"]["id"] == ALICE_ID
+
+
+async def test_search_in_foreign_chat_is_refused(limited: Harness) -> None:
+    with pytest.raises(ToolError, match="ALLOWED_CHATS"):
+        await limited.call("search_messages", query="news", chat_id=NEWS_ID)
+
+
+async def test_search_without_chat_searches_each_allowed_chat_not_globally(limited: Harness) -> None:
+    data = await limited.call("search_messages", query="deploy")
+    assert data["scope"] == "allowed_chats"
+    assert {m["chat"]["id"] for m in data["messages"]} == {DEV_ID}
+    searched = [kw["peer"] for name, kw in limited.client.calls if name == "iter_messages"]
+    assert sorted(searched) == sorted([ALICE_ID, DEV_ID])
+    assert None not in searched
+
+
+async def test_search_reports_allowed_chats_that_are_not_found() -> None:
+    harness = make_harness(ALLOWED_CHATS=f"{DEV_ID},777")
+    data = await harness.call("search_messages", query="deploy")
+    assert data["chats_not_found"] == [777]
+    assert [m["id"] for m in data["messages"]] == [101]
+
+
+async def test_get_unread_only_allowed(limited: Harness) -> None:
+    data = await limited.call("get_unread")
+    assert {c["chat"]["id"] for c in data["chats"]} == {ALICE_ID, DEV_ID}
+    fetched = {kw["peer"] for name, kw in limited.client.calls if name == "iter_messages"}
+    assert NEWS_ID not in fetched
+
+
+async def test_entity_resolving_to_foreign_peer_is_refused() -> None:
+    client = FakeTelegramClient()
+    client.chats[ALICE_ID].entity = client.chats[FAMILY_ID].entity
+    harness = make_harness(client, ALLOWED_CHATS=str(ALICE_ID))
+    with pytest.raises(ToolError, match="ALLOWED_CHATS"):
+        await harness.call("get_messages", chat_id=ALICE_ID)
+
+
+async def test_search_lists_chats_not_searched_after_flood_wait() -> None:
+    harness = make_harness(ALLOWED_CHATS=f"{ALICE_ID},{DEV_ID},{NEWS_ID}")
+    harness.client.flood["iter_messages"] = [None, 3600]
+    data = await harness.call("search_messages", query="deploy")
+    assert [m["id"] for m in data["messages"]] == [302]
+    assert data["not_searched_chat_ids"] == [DEV_ID, ALICE_ID]
+    assert data["truncated"] is True
+    assert data["retry_after"] == 3600
+
+
+async def test_search_lists_chats_not_searched_before_tool_timeout() -> None:
+    harness = make_harness(tool_timeout=0.3, ALLOWED_CHATS=f"{ALICE_ID},{DEV_ID},{NEWS_ID}")
+    harness.client.hang_peers.add(DEV_ID)
+    async with asyncio.timeout(5):
+        data = await harness.call("search_messages", query="deploy")
+    assert [m["id"] for m in data["messages"]] == [302]
+    assert data["not_searched_chat_ids"] == [DEV_ID, ALICE_ID]
+    assert "TOOL_TIMEOUT" in data["interrupted"]
+
+
+async def test_search_over_allowed_chats_without_problems_has_no_extra_fields(limited: Harness) -> None:
+    data = await limited.call("search_messages", query="deploy")
+    assert "not_searched_chat_ids" not in data
+    assert data["truncated"] is False

@@ -1,0 +1,485 @@
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+import httpx2
+import pytest
+from telethon import errors, utils
+from telethon.helpers import TotalList
+from telethon.tl import functions, types
+from telethon.tl.custom import Dialog
+
+from tg_mcp.app import Application, build_app, build_mcp
+from tg_mcp.config import Settings, load_settings
+from tg_mcp.telegram import TelegramGateway
+
+SECRET = "s3cret-path-0123456789-abcdefghijklmnop"
+SESSION = "1FakeStringSessionValue-ShouldNeverBeLogged-0123456789"
+API_HASH = "0123456789abcdef0123456789abcdef"
+HOST = "tg.example.com"
+BASE = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+FORBIDDEN_METHODS = frozenset(
+    {
+        "start",
+        "sign_in",
+        "sign_up",
+        "send_code_request",
+        "log_out",
+        "send_read_acknowledge",
+        "mark_read",
+        "send_message",
+        "send_file",
+        "edit_message",
+        "delete_messages",
+        "forward_messages",
+        "pin_message",
+    }
+)
+FORBIDDEN_REQUESTS = frozenset({"ReadHistoryRequest", "ReadMessageContentsRequest", "ReadDiscussionRequest"})
+
+ME = types.User(id=1, first_name="Me", is_self=True, access_hash=100)
+ALICE = types.User(id=10, first_name="Alice", last_name="Smith", username="alice", access_hash=101)
+BOT = types.User(id=11, first_name="Helper", bot=True, username="helper_bot", access_hash=102)
+FAMILY = types.Chat(id=20, title="Family", photo=types.ChatPhotoEmpty(), participants_count=3, date=BASE, version=1)
+DEV = types.Channel(id=30, title="Dev", photo=types.ChatPhotoEmpty(), date=BASE, megagroup=True, access_hash=103)
+NEWS = types.Channel(id=40, title="News", photo=types.ChatPhotoEmpty(), date=BASE, broadcast=True, access_hash=104)
+
+ALICE_ID = utils.get_peer_id(ALICE)
+BOT_ID = utils.get_peer_id(BOT)
+FAMILY_ID = utils.get_peer_id(FAMILY)
+DEV_ID = utils.get_peer_id(DEV)
+NEWS_ID = utils.get_peer_id(NEWS)
+
+
+def make_message(
+    chat: Any,
+    msg_id: int,
+    text: str = "",
+    *,
+    sender: Any = None,
+    minutes: int = 0,
+    media: Any = None,
+    reply_to: int | None = None,
+    out: bool = False,
+    action: Any = None,
+) -> Any:
+    peer = utils.get_peer(chat)
+    date = BASE + timedelta(minutes=minutes)
+    if action is not None:
+        msg = types.MessageService(id=msg_id, peer_id=peer, date=date, action=action)
+    else:
+        msg = types.Message(
+            id=msg_id,
+            peer_id=peer,
+            date=date,
+            message=text,
+            out=out,
+            from_id=utils.get_peer(sender) if sender is not None else None,
+            media=media,
+            reply_to=types.MessageReplyHeader(reply_to_msg_id=reply_to) if reply_to else None,
+        )
+    msg._sender = sender if sender is not None else (chat if isinstance(chat, types.User) else None)
+    msg._chat = chat
+    return msg
+
+
+def document(*attributes: Any, mime: str = "application/octet-stream", size: int = 1024) -> Any:
+    doc = types.Document(
+        id=1,
+        access_hash=1,
+        file_reference=b"",
+        date=BASE,
+        mime_type=mime,
+        size=size,
+        dc_id=2,
+        attributes=list(attributes),
+    )
+    return types.MessageMediaDocument(document=doc)
+
+
+PHOTO = types.MessageMediaPhoto(photo=types.PhotoEmpty(id=1))
+VOICE = document(types.DocumentAttributeAudio(duration=7, voice=True), mime="audio/ogg")
+PDF = document(types.DocumentAttributeFilename(file_name="report.pdf"), mime="application/pdf", size=2048)
+STICKER = document(types.DocumentAttributeSticker(alt="x", stickerset=types.InputStickerSetEmpty()), mime="image/webp")
+GEO = types.MessageMediaGeo(geo=types.GeoPoint(long=1.0, lat=2.0, access_hash=0))
+
+
+@dataclass
+class FakeChat:
+    entity: Any
+    messages: list[Any]
+    unread_count: int = 0
+    read_inbox_max_id: int = 0
+    about: str | None = None
+    participants: list[Any] | None = None
+    participants_error: Exception | None = None
+
+    @property
+    def peer_id(self) -> int:
+        return utils.get_peer_id(self.entity)
+
+
+def default_chats() -> list[FakeChat]:
+    return [
+        FakeChat(
+            ALICE,
+            [
+                make_message(ALICE, 1, "привет", sender=ALICE, minutes=1),
+                make_message(ALICE, 2, "как дела?", sender=ME, minutes=2, out=True),
+                make_message(ALICE, 3, "норм", sender=ALICE, minutes=3),
+                make_message(ALICE, 4, "", sender=ALICE, minutes=4, media=PHOTO),
+                make_message(ALICE, 5, "смотри фото", sender=ALICE, minutes=5, reply_to=4),
+            ],
+            unread_count=2,
+            read_inbox_max_id=3,
+            about="Alice bio",
+        ),
+        FakeChat(
+            DEV,
+            [
+                make_message(DEV, 101, "deploy done", sender=ALICE, minutes=10),
+                make_message(DEV, 102, "", sender=BOT, minutes=11, media=VOICE),
+                make_message(DEV, 103, "report attached", sender=ALICE, minutes=12, media=PDF),
+                make_message(DEV, 104, "", sender=ALICE, minutes=13, media=STICKER),
+                make_message(DEV, 105, "", minutes=14, action=types.MessageActionChatAddUser(users=[11])),
+            ],
+            unread_count=1,
+            read_inbox_max_id=104,
+            about="Dev chat",
+            participants=[ALICE, BOT, ME],
+        ),
+        FakeChat(
+            FAMILY,
+            [
+                make_message(FAMILY, 201, "ужин в 7", sender=ALICE, minutes=6),
+                make_message(FAMILY, 202, "", sender=ALICE, minutes=7, media=GEO),
+            ],
+            about="Family chat",
+            participants=[ALICE, ME],
+        ),
+        FakeChat(
+            NEWS,
+            [
+                make_message(NEWS, 301, "news one", sender=NEWS, minutes=20),
+                make_message(NEWS, 302, "news two deploy", sender=NEWS, minutes=21),
+                make_message(NEWS, 303, "news three", sender=NEWS, minutes=22),
+            ],
+            unread_count=3,
+            read_inbox_max_id=300,
+            about="News channel",
+            participants_error=errors.ChatAdminRequiredError(request=None),
+        ),
+        FakeChat(BOT, [make_message(BOT, 401, "/start", sender=ME, minutes=0, out=True)]),
+    ]
+
+
+class FakeTelegramClient:
+    def __init__(self, chats: list[FakeChat] | None = None, *, authorized: bool = True) -> None:
+        self.chats = {c.peer_id: c for c in (chats if chats is not None else default_chats())}
+        self.authorized = authorized
+        self.connected = False
+        self.connect_error: BaseException | None = None
+        self.connect_hangs = False
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.flood: dict[str, list[int | None]] = {}
+        self.hang: set[str] = set()
+        self.hang_peers: set[int] = set()
+        self.cached: set[int] = set(self.chats)
+
+    def _record(self, name: str, **kwargs: Any) -> None:
+        self.calls.append((name, kwargs))
+
+    def call_names(self) -> list[str]:
+        return [name for name, _ in self.calls]
+
+    def forbidden_calls(self) -> list[str]:
+        return [n for n in self.call_names() if n in FORBIDDEN_METHODS or n in FORBIDDEN_REQUESTS or "unexpected" in n]
+
+    async def _enter(self, name: str, peer: int | None = None) -> None:
+        if name in self.hang or (peer is not None and peer in self.hang_peers):
+            await asyncio.Event().wait()
+        plan = self.flood.get(name)
+        if plan:
+            seconds = plan.pop(0)
+            if seconds is not None:
+                raise errors.FloodWaitError(request=None, capture=seconds)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        self.calls.append((f"unexpected:{name}", {}))
+        raise AttributeError(name)
+
+    async def connect(self) -> None:
+        self._record("connect")
+        if self.connect_hangs:
+            await asyncio.Event().wait()
+        if self.connect_error is not None:
+            raise self.connect_error
+        self.connected = True
+
+    def is_connected(self) -> bool:
+        return self.connected
+
+    async def is_user_authorized(self) -> bool:
+        self._record("is_user_authorized")
+        return self.authorized
+
+    async def disconnect(self) -> None:
+        self._record("disconnect")
+        self.connected = False
+
+    def _dialogs(self) -> list[Any]:
+        result = []
+        for chat in self.chats.values():
+            top = max(chat.messages, key=lambda m: m.id) if chat.messages else None
+            raw = types.Dialog(
+                peer=utils.get_peer(chat.entity),
+                top_message=top.id if top else 0,
+                read_inbox_max_id=chat.read_inbox_max_id,
+                read_outbox_max_id=0,
+                unread_count=chat.unread_count,
+                unread_mentions_count=0,
+                unread_reactions_count=0,
+                unread_poll_votes_count=0,
+                notify_settings=types.PeerNotifySettings(),
+            )
+            result.append(Dialog(None, raw, {chat.peer_id: chat.entity}, top))
+        return sorted(result, key=lambda d: d.date or BASE, reverse=True)
+
+    async def get_dialogs(self, limit: int | None = None) -> list[Any]:
+        self._record("get_dialogs", limit=limit)
+        await self._enter("get_dialogs")
+        self.cached = set(self.chats)
+        return self._dialogs()[:limit]
+
+    async def iter_dialogs(self, limit: int | None = None) -> AsyncIterator[Any]:
+        self._record("iter_dialogs", limit=limit)
+        await self._enter("iter_dialogs")
+        for dialog in self._dialogs()[:limit]:
+            yield dialog
+
+    async def iter_messages(
+        self,
+        entity: Any,
+        limit: int | None = None,
+        *,
+        offset_id: int = 0,
+        min_id: int = 0,
+        search: str | None = None,
+    ) -> AsyncIterator[Any]:
+        peer = None if entity is None else utils.get_peer_id(entity)
+        self._record("iter_messages", peer=peer, limit=limit, offset_id=offset_id, min_id=min_id, search=search)
+        await self._enter("iter_messages", peer)
+        chats = self.chats.values() if peer is None else [self.chats[peer]]
+        pool = [m for c in chats for m in c.messages]
+        pool.sort(key=lambda m: (m.date, m.id), reverse=True)
+        produced = 0
+        for msg in pool:
+            if offset_id and msg.id >= offset_id:
+                continue
+            if min_id and msg.id <= min_id:
+                continue
+            if search is not None and search.lower() not in (getattr(msg, "message", None) or "").lower():
+                continue
+            if limit is not None and produced >= limit:
+                return
+            produced += 1
+            yield msg
+
+    async def get_entity(self, peer: int) -> Any:
+        self._record("get_entity", peer=peer)
+        await self._enter("get_entity", peer)
+        if peer not in self.chats and -(10**12) < peer < 0:
+            raise KeyError(-peer)
+        if peer not in self.chats or peer not in self.cached:
+            raise ValueError(f"Could not find the input entity for {peer}")
+        return self.chats[peer].entity
+
+    async def get_participants(self, entity: Any, limit: int | None = None) -> Any:
+        peer = utils.get_peer_id(entity)
+        self._record("get_participants", peer=peer, limit=limit)
+        await self._enter("get_participants", peer)
+        chat = self.chats[peer]
+        if chat.participants_error is not None:
+            raise chat.participants_error
+        result = TotalList(chat.participants[:limit])
+        result.total = len(chat.participants)
+        return result
+
+    async def __call__(self, request: Any) -> Any:
+        name = type(request).__name__
+        self._record(name)
+        await self._enter(name)
+        if isinstance(request, functions.users.GetFullUserRequest):
+            chat = self.chats[utils.get_peer_id(request.id)]
+            return SimpleNamespace(full_user=SimpleNamespace(about=chat.about))
+        if isinstance(request, functions.channels.GetFullChannelRequest):
+            chat = self.chats[utils.get_peer_id(request.channel)]
+            count = len(chat.participants or []) or 1000
+            return SimpleNamespace(full_chat=SimpleNamespace(about=chat.about, participants_count=count))
+        if isinstance(request, functions.messages.GetFullChatRequest):
+            chat = self.chats[-request.chat_id]
+            members = SimpleNamespace(participants=list(chat.participants or []))
+            return SimpleNamespace(full_chat=SimpleNamespace(about=chat.about, participants=members))
+        raise AssertionError(f"unexpected request {name}")
+
+    async def start(self, *args: Any, **kwargs: Any) -> None:
+        self._record("start")
+
+    async def sign_in(self, *args: Any, **kwargs: Any) -> None:
+        self._record("sign_in")
+
+    async def send_code_request(self, *args: Any, **kwargs: Any) -> None:
+        self._record("send_code_request")
+
+    async def send_read_acknowledge(self, *args: Any, **kwargs: Any) -> None:
+        self._record("send_read_acknowledge")
+
+    async def send_message(self, *args: Any, **kwargs: Any) -> None:
+        self._record("send_message")
+
+
+def make_env(**overrides: Any) -> dict[str, str]:
+    env = {
+        "TG_API_ID": "12345",
+        "TG_API_HASH": API_HASH,
+        "TG_SESSION": SESSION,
+        "MCP_SECRET_PATH": SECRET,
+        "DOMAIN": HOST,
+        "LOG_LEVEL": "INFO",
+    }
+    for key, value in overrides.items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = str(value)
+    return env
+
+
+def make_settings(**overrides: Any) -> Settings:
+    return load_settings(make_env(**overrides))
+
+
+class SleepRecorder:
+    def __init__(self) -> None:
+        self.calls: list[float] = []
+
+    async def __call__(self, seconds: float) -> None:
+        self.calls.append(seconds)
+
+
+@dataclass
+class Harness:
+    settings: Settings
+    client: FakeTelegramClient
+    gateway: TelegramGateway
+    sleep: SleepRecorder
+    mcp: Any = field(default=None)
+
+    async def call(self, tool: str, **arguments: Any) -> dict[str, Any]:
+        result = await self.mcp.call_tool(tool, arguments)
+        assert not result.is_error
+        return json.loads(result.content[0].text)
+
+    async def raw(self, tool: str, **arguments: Any) -> str:
+        result = await self.mcp.call_tool(tool, arguments)
+        return result.content[0].text
+
+
+def make_harness(
+    client: FakeTelegramClient | None = None,
+    *,
+    tool_timeout: float | None = None,
+    request_timeout: float = 30.0,
+    **env: Any,
+) -> Harness:
+    settings = make_settings(**env)
+    if tool_timeout is not None:
+        settings = dataclasses.replace(settings, tool_timeout=tool_timeout)
+    client = client or FakeTelegramClient()
+    client.connected = True
+    sleep = SleepRecorder()
+    gateway = TelegramGateway(
+        client,
+        allowed_chats=settings.allowed_chats,
+        flood_wait_max=settings.flood_wait_max,
+        sleep=sleep,
+        startup_timeout=0.5,
+        request_timeout=request_timeout,
+    )
+    harness = Harness(settings, client, gateway, sleep)
+    harness.mcp = build_mcp(settings, gateway)
+    return harness
+
+
+@pytest.fixture
+def harness() -> Harness:
+    return make_harness()
+
+
+@asynccontextmanager
+async def run_lifespan(app: Application) -> AsyncIterator[None]:
+    to_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    from_app: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    task = asyncio.create_task(
+        app({"type": "lifespan", "asgi": {"version": "3.0"}, "state": {}}, to_app.get, from_app.put)
+    )
+    await to_app.put({"type": "lifespan.startup"})
+    message = await from_app.get()
+    if message["type"] != "lifespan.startup.complete":
+        await task
+        raise RuntimeError(message.get("message", message["type"]))
+    try:
+        yield
+    finally:
+        await to_app.put({"type": "lifespan.shutdown"})
+        await from_app.get()
+        await task
+
+
+@asynccontextmanager
+async def http_client(
+    client: FakeTelegramClient | None = None, *, base_url: str = f"http://{HOST}", **env: Any
+) -> AsyncIterator[tuple[httpx2.AsyncClient, FakeTelegramClient]]:
+    settings = make_settings(**env)
+    client = client or FakeTelegramClient()
+    gateway = TelegramGateway(
+        client, allowed_chats=settings.allowed_chats, flood_wait_max=settings.flood_wait_max, startup_timeout=0.5
+    )
+    app = build_app(settings, gateway)
+    async with run_lifespan(app):
+        transport = httpx2.ASGITransport(app=app)
+        async with httpx2.AsyncClient(transport=transport, base_url=base_url) as http:
+            yield http, client
+
+
+MCP_HEADERS = {
+    "Content-Type": "application/json",
+    "Accept": "application/json, text/event-stream",
+    "MCP-Protocol-Version": "2025-06-18",
+}
+
+
+def rpc(method: str, params: dict[str, Any] | None = None, request_id: int | None = 1) -> dict[str, Any]:
+    body: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+    if request_id is not None:
+        body["id"] = request_id
+    if params is not None:
+        body["params"] = params
+    return body
+
+
+INITIALIZE = rpc(
+    "initialize",
+    {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "pytest", "version": "1"}},
+)

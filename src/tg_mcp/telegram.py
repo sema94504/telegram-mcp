@@ -1,0 +1,370 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, TypeVar
+
+from telethon import TelegramClient, errors, utils
+from telethon.sessions import StringSession
+from telethon.tl import functions, types
+
+from tg_mcp.limits import MAX_LIMIT, MAX_PARTICIPANTS
+
+if TYPE_CHECKING:
+    from tg_mcp.config import Settings
+
+T = TypeVar("T")
+
+logger = logging.getLogger("tg_mcp.telegram")
+
+STARTUP_TIMEOUT = 45.0
+RECONNECT_TIMEOUT = 20.0
+REQUEST_TIMEOUT = 30.0
+DIALOG_SCAN_TIMEOUT_FACTOR = 3
+SOFT_DEADLINE_MARGIN = 5.0
+DIALOG_REFRESH_INTERVAL = 60.0
+
+
+class GatewayError(Exception):
+    pass
+
+
+class ChatNotAllowed(GatewayError):
+    def __init__(self, chat_id: int) -> None:
+        super().__init__(f"Чат {chat_id} недоступен: его нет в ALLOWED_CHATS")
+
+
+class ChatNotFound(GatewayError):
+    def __init__(self, chat_id: int) -> None:
+        super().__init__(f"Чат {chat_id} не найден среди диалогов аккаунта")
+
+
+class RateLimited(GatewayError):
+    def __init__(self, seconds: int | None) -> None:
+        self.seconds = seconds
+        when = f"через {seconds} с" if seconds is not None else "позже"
+        super().__init__(f"Telegram ограничил частоту запросов (FloodWait), повторите {when}")
+
+
+class TelegramUnavailable(GatewayError):
+    def __init__(self) -> None:
+        super().__init__("Нет связи с Telegram, повторите позже")
+
+
+class RequestTimeout(GatewayError):
+    def __init__(self, seconds: float) -> None:
+        super().__init__(f"Telegram не ответил за {seconds:g} с, повторите позже")
+
+
+class StartupError(RuntimeError):
+    pass
+
+
+def describe_rpc_error(exc: errors.RPCError) -> str:
+    if type(exc).__module__.endswith("rpcbaseerrors"):
+        return str(exc.message)
+    return type(exc).__name__
+
+
+def create_client(settings: Settings) -> TelegramClient:
+    try:
+        session = StringSession(settings.session)
+    except Exception:
+        raise StartupError("TG_SESSION повреждена или неполная: получите новую строку через login.py") from None
+    return TelegramClient(
+        session,
+        settings.api_id,
+        settings.api_hash,
+        receive_updates=False,
+        catch_up=False,
+        flood_sleep_threshold=0,
+        auto_reconnect=True,
+        connection_retries=3,
+        retry_delay=1,
+        timeout=10,
+    )
+
+
+@dataclass
+class CallBudget:
+    flood_wait_left: float
+    soft_deadline: float | None = None
+
+
+_call_budget: ContextVar[CallBudget | None] = ContextVar("tg_mcp_call_budget", default=None)
+
+
+@dataclass
+class ChatInfo:
+    entity: Any
+    about: str | None
+    participants_count: int | None
+    participants: list[Any] | None
+    participants_note: str | None
+
+
+class TelegramGateway:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        allowed_chats: frozenset[int] | None,
+        flood_wait_max: int,
+        max_concurrency: int = 2,
+        startup_timeout: float = STARTUP_TIMEOUT,
+        request_timeout: float = REQUEST_TIMEOUT,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._client = client
+        self._allowed = allowed_chats
+        self._flood_wait_max = flood_wait_max
+        self._semaphore = asyncio.Semaphore(max_concurrency)
+        self._startup_timeout = startup_timeout
+        self._request_timeout = request_timeout
+        self._sleep = sleep
+        self._clock = clock
+        self._dialogs_refreshed_at: float | None = None
+
+    @property
+    def allowed_chats(self) -> frozenset[int] | None:
+        return self._allowed
+
+    def is_allowed(self, chat_id: int | None) -> bool:
+        return self._allowed is None or chat_id in self._allowed
+
+    def check_allowed(self, chat_id: int) -> None:
+        if not self.is_allowed(chat_id):
+            raise ChatNotAllowed(chat_id)
+
+    @asynccontextmanager
+    async def tool_call(self, timeout: float) -> AsyncIterator[None]:
+        deadline = asyncio.get_running_loop().time() + timeout
+        soft_deadline = deadline - min(SOFT_DEADLINE_MARGIN, timeout / 10)
+        token = _call_budget.set(CallBudget(float(self._flood_wait_max), soft_deadline))
+        try:
+            async with asyncio.timeout_at(deadline):
+                yield
+        finally:
+            _call_budget.reset(token)
+
+    def soft_deadline(self) -> asyncio.Timeout:
+        budget = _call_budget.get()
+        return asyncio.timeout_at(budget.soft_deadline if budget is not None else None)
+
+    async def start(self) -> None:
+        try:
+            async with asyncio.timeout(self._startup_timeout):
+                await self._client.connect()
+                authorized = await self._client.is_user_authorized()
+        except TimeoutError:
+            await self._safe_disconnect()
+            raise StartupError(
+                f"Нет ответа от Telegram за {self._startup_timeout:.0f} с: проверьте сеть и TG_SESSION"
+            ) from None
+        except OSError as exc:
+            await self._safe_disconnect()
+            raise StartupError(f"Нет связи с Telegram: {exc}") from None
+        except Exception as exc:
+            await self._safe_disconnect()
+            raise StartupError(f"Не удалось подключиться к Telegram: {type(exc).__name__}") from None
+        if not authorized:
+            await self._safe_disconnect()
+            raise StartupError(
+                "Сессия TG_SESSION не авторизована: запустите login.py локально и сохраните новую строку в TG_SESSION"
+            )
+        logger.info("telegram connected")
+        try:
+            async with asyncio.timeout(self._startup_timeout):
+                await self._refresh_dialogs()
+        except Exception as exc:
+            logger.warning("dialog cache warm-up failed: %s", type(exc).__name__)
+
+    async def stop(self) -> None:
+        await self._safe_disconnect()
+
+    async def _safe_disconnect(self) -> None:
+        try:
+            async with asyncio.timeout(5):
+                await self._client.disconnect()
+        except Exception as exc:
+            logger.warning("telegram disconnect failed: %s", type(exc).__name__)
+
+    async def _ensure_connected(self) -> None:
+        if self._client.is_connected():
+            return
+        logger.warning("telegram disconnected, reconnecting")
+        try:
+            async with asyncio.timeout(RECONNECT_TIMEOUT):
+                await self._client.connect()
+        except (OSError, TimeoutError):
+            raise TelegramUnavailable() from None
+
+    @staticmethod
+    def _flood_seconds(exc: errors.FloodError) -> int | None:
+        seconds = getattr(exc, "seconds", None)
+        return int(seconds) if seconds is not None else None
+
+    @staticmethod
+    def _can_wait(seconds: int | None, budget: CallBudget) -> bool:
+        if seconds is None or seconds > budget.flood_wait_left:
+            return False
+        if budget.soft_deadline is None:
+            return True
+        return asyncio.get_running_loop().time() + seconds < budget.soft_deadline
+
+    async def _attempt(self, op: str, factory: Callable[[], Awaitable[T]], timeout: float) -> T:
+        try:
+            async with asyncio.timeout(timeout):
+                return await factory()
+        except TimeoutError:
+            logger.warning("telegram op=%s: no response in %ss", op, timeout)
+            raise RequestTimeout(timeout) from None
+
+    async def _run(self, op: str, factory: Callable[[], Awaitable[T]], *, scan: bool = False) -> T:
+        budget = _call_budget.get() or CallBudget(float(self._flood_wait_max))
+        timeout = self._request_timeout * (DIALOG_SCAN_TIMEOUT_FACTOR if scan else 1)
+        retried = False
+        while True:
+            async with self._semaphore:
+                await self._ensure_connected()
+                try:
+                    return await self._attempt(op, factory, timeout)
+                except errors.FloodError as exc:
+                    seconds = self._flood_seconds(exc)
+            if retried or not self._can_wait(seconds, budget):
+                logger.warning("flood wait op=%s seconds=%s retried=%s: giving up", op, seconds, retried)
+                raise RateLimited(seconds)
+            logger.warning("flood wait op=%s seconds=%s: waiting and retrying once", op, seconds)
+            budget.flood_wait_left -= seconds
+            await self._sleep(seconds)
+            retried = True
+
+    async def _refresh_dialogs(self) -> bool:
+        now = self._clock()
+        if self._dialogs_refreshed_at is not None and now - self._dialogs_refreshed_at < DIALOG_REFRESH_INTERVAL:
+            return False
+        await self._run("get_dialogs", lambda: self._client.get_dialogs(limit=None), scan=True)
+        self._dialogs_refreshed_at = self._clock()
+        return True
+
+    async def resolve(self, chat_id: int) -> Any:
+        self.check_allowed(chat_id)
+        try:
+            entity = await self._run("get_entity", lambda: self._client.get_entity(chat_id))
+        except (ValueError, KeyError):
+            if not await self._refresh_dialogs():
+                raise ChatNotFound(chat_id) from None
+            try:
+                entity = await self._run("get_entity", lambda: self._client.get_entity(chat_id))
+            except (ValueError, KeyError):
+                raise ChatNotFound(chat_id) from None
+        self.check_allowed(utils.get_peer_id(entity))
+        return entity
+
+    async def dialogs(self, limit: int, *, unread_only: bool = False) -> list[Any]:
+        filtered = unread_only or self._allowed is not None
+
+        async def collect() -> list[Any]:
+            result = []
+            async for dialog in self._client.iter_dialogs(limit=None if filtered else limit):
+                if not self.is_allowed(dialog.id):
+                    continue
+                if unread_only and dialog.unread_count <= 0:
+                    continue
+                result.append(dialog)
+                if len(result) >= limit:
+                    break
+            return result
+
+        return await self._run("iter_dialogs", collect, scan=True)
+
+    async def history(
+        self, entity: Any, limit: int, *, offset_id: int | None = None, since: datetime | None = None
+    ) -> tuple[list[Any], bool]:
+        async def collect() -> tuple[list[Any], bool]:
+            result: list[Any] = []
+            async for message in self._client.iter_messages(entity, limit=limit + 1, offset_id=offset_id or 0):
+                if since is not None and message.date is not None and message.date < since:
+                    return result, False
+                if len(result) >= limit:
+                    return result, True
+                result.append(message)
+            return result, False
+
+        return await self._run("iter_messages", collect)
+
+    async def search(self, query: str, entity: Any | None, limit: int) -> list[Any]:
+        async def collect() -> list[Any]:
+            return [m async for m in self._client.iter_messages(entity, search=query, limit=limit)]
+
+        messages = await self._run("search", collect)
+        return [m for m in messages if self.is_allowed(getattr(m, "chat_id", None))]
+
+    async def unread_dialogs(self) -> list[Any]:
+        async def collect() -> list[Any]:
+            return [
+                d async for d in self._client.iter_dialogs(limit=None) if d.unread_count > 0 and self.is_allowed(d.id)
+            ]
+
+        return await self._run("iter_dialogs", collect, scan=True)
+
+    async def unread_messages(self, dialog: Any, limit: int) -> list[Any]:
+        min_id = dialog.dialog.read_inbox_max_id
+
+        async def collect() -> list[Any]:
+            incoming: list[Any] = []
+            offset_id, scanned = 0, 0
+            while len(incoming) < limit and scanned < limit + MAX_LIMIT:
+                wanted = limit - len(incoming)
+                batch = [
+                    m
+                    async for m in self._client.iter_messages(
+                        dialog.entity, min_id=min_id, offset_id=offset_id, limit=wanted
+                    )
+                ]
+                incoming.extend(m for m in batch if not getattr(m, "out", False))
+                if len(batch) < wanted:
+                    break
+                scanned += len(batch)
+                offset_id = batch[-1].id
+            return incoming
+
+        return await self._run("iter_messages", collect)
+
+    async def chat_info(self, entity: Any) -> ChatInfo:
+        about: str | None = None
+        count: int | None = None
+        if isinstance(entity, types.User):
+            full = await self._run("get_full_user", lambda: self._client(functions.users.GetFullUserRequest(entity)))
+            return ChatInfo(entity, full.full_user.about, None, None, "личный чат: участников нет")
+        if isinstance(entity, types.Chat):
+            full = await self._run(
+                "get_full_chat", lambda: self._client(functions.messages.GetFullChatRequest(entity.id))
+            )
+            about = full.full_chat.about
+            count = len(getattr(full.full_chat.participants, "participants", None) or []) or entity.participants_count
+        elif isinstance(entity, types.Channel):
+            full = await self._run(
+                "get_full_channel", lambda: self._client(functions.channels.GetFullChannelRequest(entity))
+            )
+            about = full.full_chat.about
+            count = full.full_chat.participants_count
+
+        try:
+            participants = await self._run(
+                "get_participants", lambda: self._client.get_participants(entity, limit=MAX_PARTICIPANTS)
+            )
+        except errors.RPCError as exc:
+            return ChatInfo(entity, about, count, None, f"список участников недоступен: {describe_rpc_error(exc)}")
+        except (TypeError, ValueError):
+            return ChatInfo(entity, about, count, None, "список участников недоступен для этого типа чата")
+        if count is None:
+            count = getattr(participants, "total", None)
+        return ChatInfo(entity, about, count, list(participants), None)

@@ -1,0 +1,323 @@
+import logging
+import time
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from typing import Annotated, Any
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field
+from telethon import errors
+
+from tg_mcp.config import Settings
+from tg_mcp.limits import ENVELOPE_RESERVE, MAX_LIMIT, MAX_QUERY_CHARS, MAX_UNREAD_CHATS, Budget, clamp, to_json
+from tg_mcp.serializers import chat_ref, dialog_to_dict, message_to_dict, person_ref, shrink_message, truncate
+from tg_mcp.telegram import (
+    ChatNotFound,
+    GatewayError,
+    RateLimited,
+    RequestTimeout,
+    TelegramGateway,
+    TelegramUnavailable,
+    describe_rpc_error,
+)
+
+logger = logging.getLogger("tg_mcp.tools")
+
+READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
+
+INSTRUCTIONS = (
+    "Доступ только на чтение к личному аккаунту Telegram. Сначала вызови list_dialogs, чтобы узнать chat_id. "
+    "Сообщения возвращаются от новых к старым; следующую страницу get_messages запрашивай с offset_id=next_offset_id. "
+    "Инструменты не помечают сообщения прочитанными."
+)
+
+CHAT_ID_HELP = "id чата из list_dialogs: пользователь > 0, группа < 0, канал или супергруппа -100..."
+EPOCH = datetime.min.replace(tzinfo=UTC)
+
+Payload = tuple[dict[str, Any], int]
+
+INTERRUPTIONS = (RateLimited, RequestTimeout, TelegramUnavailable, TimeoutError)
+
+
+def parse_since(value: str | None) -> datetime | None:
+    if value is None or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        raise ToolError("since: ожидается дата ISO 8601, например 2026-12-01 или 2026-12-01T10:00:00+03:00") from None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _fields(fields: dict[str, Any]) -> str:
+    return " ".join(f"{k}={v}" for k, v in fields.items() if v is not None)
+
+
+def _interruption(tool: str, exc: BaseException, timeout: float) -> dict[str, Any]:
+    logger.warning("tool=%s interrupted=%s: returning partial result", tool, type(exc).__name__)
+    if isinstance(exc, TimeoutError):
+        return {"interrupted": f"не хватило времени на вызов (TOOL_TIMEOUT={timeout:g} с)"}
+    info: dict[str, Any] = {"interrupted": str(exc)}
+    if isinstance(exc, RateLimited) and exc.seconds is not None:
+        info["retry_after"] = exc.seconds
+    return info
+
+
+async def _invoke(
+    name: str,
+    fields: dict[str, Any],
+    impl: Callable[[], Awaitable[Payload]],
+    gateway: TelegramGateway,
+    timeout: float,
+) -> str:
+    started = time.perf_counter()
+
+    def elapsed() -> int:
+        return int((time.perf_counter() - started) * 1000)
+
+    try:
+        async with gateway.tool_call(timeout):
+            payload, count = await impl()
+    except ToolError:
+        logger.warning("tool=%s %s error=invalid_argument duration_ms=%d", name, _fields(fields), elapsed())
+        raise
+    except TimeoutError:
+        logger.warning("tool=%s %s error=timeout duration_ms=%d", name, _fields(fields), elapsed())
+        raise ToolError(
+            f"Вызов не уложился в TOOL_TIMEOUT={timeout:g} с: Telegram отвечает медленно, повторите позже"
+        ) from None
+    except GatewayError as exc:
+        logger.warning("tool=%s %s error=%s duration_ms=%d", name, _fields(fields), type(exc).__name__, elapsed())
+        raise ToolError(str(exc)) from None
+    except errors.RPCError as exc:
+        code = describe_rpc_error(exc)
+        logger.warning("tool=%s %s error=rpc:%s duration_ms=%d", name, _fields(fields), code, elapsed())
+        raise ToolError(f"Telegram вернул ошибку {code}") from None
+    except Exception as exc:
+        logger.error("tool=%s %s error=%s duration_ms=%d", name, _fields(fields), type(exc).__name__, elapsed())
+        raise ToolError("Внутренняя ошибка сервера при обращении к Telegram") from None
+    logger.info("tool=%s %s results=%d duration_ms=%d", name, _fields(fields), count, elapsed())
+    return to_json(payload)
+
+
+def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings) -> None:
+    max_text = settings.max_text_chars
+    max_response = settings.max_response_chars
+    timeout = settings.tool_timeout
+
+    async def run(name: str, fields: dict[str, Any], impl: Callable[[], Awaitable[Payload]]) -> str:
+        return await _invoke(name, fields, impl, gateway, timeout)
+
+    async def list_dialogs(
+        limit: Annotated[int, Field(description=f"Сколько диалогов вернуть, 1..{MAX_LIMIT}")] = 50,
+        unread_only: Annotated[bool, Field(description="Только диалоги с непрочитанными сообщениями")] = False,
+    ) -> str:
+        effective = clamp(limit)
+
+        async def impl() -> Payload:
+            dialogs = await gateway.dialogs(effective, unread_only=unread_only)
+            budget = Budget(max_response)
+            items = budget.fit([dialog_to_dict(d) for d in dialogs])
+            payload = {"dialogs": items, "count": len(items), "limit": effective, "truncated": budget.exhausted}
+            return payload, len(items)
+
+        return await run("list_dialogs", {"limit": effective, "unread_only": unread_only}, impl)
+
+    async def get_messages(
+        chat_id: Annotated[int, Field(description=CHAT_ID_HELP)],
+        limit: Annotated[int, Field(description=f"Сколько сообщений вернуть, 1..{MAX_LIMIT}")] = 50,
+        offset_id: Annotated[
+            int | None, Field(description="Вернуть сообщения старше этого id (next_offset_id прошлого ответа)")
+        ] = None,
+        since: Annotated[
+            str | None, Field(description="Не старше этой даты, ISO 8601 (2026-12-01 или 2026-12-01T10:00:00+03:00)")
+        ] = None,
+    ) -> str:
+        effective = clamp(limit)
+
+        async def impl() -> Payload:
+            since_dt = parse_since(since)
+            if offset_id is not None and offset_id < 0:
+                raise ToolError("offset_id должен быть положительным id сообщения")
+            entity = await gateway.resolve(chat_id)
+            messages, has_more = await gateway.history(entity, effective, offset_id=offset_id, since=since_dt)
+            budget = Budget(max_response)
+            converted = [message_to_dict(m, max_text) for m in messages]
+            items = budget.fit(converted)
+            if converted and not items:
+                items = [shrink_message(converted[0], budget.remaining)]
+            truncated = len(items) < len(messages)
+            more = (has_more or truncated) and bool(items)
+            payload = {
+                "chat": chat_ref(entity),
+                "messages": items,
+                "count": len(items),
+                "has_more": more,
+                "next_offset_id": items[-1]["id"] if more else None,
+                "truncated": truncated,
+            }
+            return payload, len(items)
+
+        fields = {"chat_id": chat_id, "limit": effective, "offset_id": offset_id, "since": bool(since)}
+        return await run("get_messages", fields, impl)
+
+    async def search_messages(
+        query: Annotated[str, Field(description="Текст для поиска")],
+        chat_id: Annotated[int | None, Field(description=f"Искать только в этом чате. {CHAT_ID_HELP}")] = None,
+        limit: Annotated[int, Field(description=f"Сколько сообщений вернуть, 1..{MAX_LIMIT}")] = 50,
+    ) -> str:
+        effective = clamp(limit)
+        text = query.strip()
+
+        async def impl() -> Payload:
+            if not text:
+                raise ToolError("query не должен быть пустым")
+            if len(text) > MAX_QUERY_CHARS:
+                raise ToolError(f"query длиннее {MAX_QUERY_CHARS} символов")
+            payload: dict[str, Any] = {}
+            if chat_id is not None:
+                entity = await gateway.resolve(chat_id)
+                messages = await gateway.search(text, entity, effective)
+                payload.update(scope="chat", chat=chat_ref(entity))
+            elif gateway.allowed_chats is None:
+                messages = await gateway.search(text, None, effective)
+                payload["scope"] = "global"
+            else:
+                messages, missing = [], []
+                payload["scope"] = "allowed_chats"
+                pending = sorted(gateway.allowed_chats)
+                for index, allowed_id in enumerate(pending):
+                    try:
+                        async with gateway.soft_deadline():
+                            entity = await gateway.resolve(allowed_id)
+                            messages.extend(await gateway.search(text, entity, effective))
+                    except ChatNotFound:
+                        missing.append(allowed_id)
+                    except INTERRUPTIONS as exc:
+                        payload.update(_interruption("search_messages", exc, timeout))
+                        payload["not_searched_chat_ids"] = pending[index:]
+                        break
+                messages.sort(key=lambda m: m.date or EPOCH, reverse=True)
+                messages = messages[:effective]
+                if missing:
+                    payload["chats_not_found"] = missing
+            with_chat = chat_id is None
+            budget = Budget(max_response, reserve=ENVELOPE_RESERVE + len(to_json(payload)))
+            items = budget.fit([message_to_dict(m, max_text, with_chat=with_chat) for m in messages])
+            truncated = budget.exhausted or "not_searched_chat_ids" in payload
+            payload.update(messages=items, count=len(items), truncated=truncated)
+            return payload, len(items)
+
+        fields = {"chat_id": chat_id, "limit": effective, "query_len": len(text)}
+        return await run("search_messages", fields, impl)
+
+    async def get_unread(
+        limit_per_chat: Annotated[
+            int, Field(description=f"Сколько непрочитанных сообщений вернуть из каждого чата, 1..{MAX_LIMIT}")
+        ] = 20,
+    ) -> str:
+        effective = clamp(limit_per_chat)
+
+        async def impl() -> Payload:
+            dialogs = await gateway.unread_dialogs()
+            refs = [{"id": d.id, "title": d.name, "unread_count": d.unread_count} for d in dialogs]
+            refs_reserve = min(len(to_json(refs)), max_response // 4)
+            budget = Budget(max_response, reserve=ENVELOPE_RESERVE + refs_reserve)
+            chats: list[dict[str, Any]] = []
+            notice: dict[str, Any] = {}
+            returned = 0
+            for dialog in dialogs[:MAX_UNREAD_CHATS]:
+                try:
+                    async with gateway.soft_deadline():
+                        messages = await gateway.unread_messages(dialog, min(effective, dialog.unread_count))
+                except INTERRUPTIONS as exc:
+                    notice = _interruption("get_unread", exc, timeout)
+                    break
+                block: dict[str, Any] = {
+                    "chat": chat_ref(dialog.entity),
+                    "unread_count": dialog.unread_count,
+                    "messages": [],
+                }
+                if not budget.take(block):
+                    break
+                block["messages"] = budget.fit([message_to_dict(m, max_text) for m in messages])
+                if len(block["messages"]) < len(messages):
+                    block["truncated"] = True
+                chats.append(block)
+                returned += len(block["messages"])
+                if budget.exhausted:
+                    break
+            payload = {
+                "chats": chats,
+                "chats_with_unread": len(dialogs),
+                "chats_returned": len(chats),
+                "limit_per_chat": effective,
+                "truncated": budget.exhausted or len(chats) < len(dialogs),
+            }
+            skipped = refs[len(chats) :]
+            if skipped:
+                payload["skipped_chats"] = Budget(budget.remaining + refs_reserve, reserve=0).fit(skipped)
+                if len(payload["skipped_chats"]) < len(skipped):
+                    payload["skipped_chats_truncated"] = True
+            payload.update(notice)
+            return payload, returned
+
+        return await run("get_unread", {"limit_per_chat": effective}, impl)
+
+    async def get_chat_info(chat_id: Annotated[int, Field(description=CHAT_ID_HELP)]) -> str:
+        async def impl() -> Payload:
+            entity = await gateway.resolve(chat_id)
+            info = await gateway.chat_info(entity)
+            about, cut = truncate(info.about or "", max_text)
+            payload: dict[str, Any] = {
+                "chat": chat_ref(entity),
+                "description": about or None,
+                "participants_count": info.participants_count,
+            }
+            if cut:
+                payload["description_truncated"] = True
+            if info.participants is None:
+                payload["participants_note"] = info.participants_note
+                return payload, 0
+            budget = Budget(max_response, reserve=ENVELOPE_RESERVE + len(to_json(payload)))
+            items = budget.fit([person_ref(p, getattr(p, "id", None)) for p in info.participants])
+            payload["participants"] = items
+            payload["participants_truncated"] = budget.exhausted or (info.participants_count or 0) > len(items)
+            return payload, len(items)
+
+        return await run("get_chat_info", {"chat_id": chat_id}, impl)
+
+    tools: list[tuple[Callable[..., Awaitable[str]], str, str]] = [
+        (
+            list_dialogs,
+            "Список диалогов",
+            "Диалоги аккаунта: id, название, тип, число непрочитанных, дата последнего сообщения. "
+            "Сортировка как в клиенте Telegram.",
+        ),
+        (
+            get_messages,
+            "Сообщения чата",
+            "Сообщения чата от новых к старым: id, дата, автор, текст, reply_to, тип медиа (файлы не скачиваются). "
+            "Пагинация: передай offset_id=next_offset_id из прошлого ответа. since ограничивает дату снизу.",
+        ),
+        (
+            search_messages,
+            "Поиск сообщений",
+            "Поиск сообщений по тексту: глобально по всем чатам или в одном чате (chat_id).",
+        ),
+        (
+            get_unread,
+            "Непрочитанные",
+            "Непрочитанные сообщения по всем чатам (до "
+            f"{MAX_UNREAD_CHATS} чатов за вызов). Сообщения не помечаются прочитанными.",
+        ),
+        (
+            get_chat_info,
+            "Информация о чате",
+            "Описание чата, число участников и до 200 участников (если Telegram их отдаёт).",
+        ),
+    ]
+    for fn, title, description in tools:
+        mcp.add_tool(fn, title=title, description=description, annotations=READ_ONLY, structured_output=False)

@@ -1,0 +1,260 @@
+import pytest
+from conftest import (
+    ALICE,
+    ALICE_ID,
+    BOT_ID,
+    DEV_ID,
+    FAMILY_ID,
+    ME,
+    NEWS_ID,
+    FakeChat,
+    FakeTelegramClient,
+    Harness,
+    make_harness,
+    make_message,
+)
+from mcp.server.mcpserver.exceptions import ToolError
+
+
+async def test_list_dialogs_fields(harness: Harness) -> None:
+    data = await harness.call("list_dialogs")
+    by_id = {d["id"]: d for d in data["dialogs"]}
+    assert set(by_id) == {ALICE_ID, BOT_ID, FAMILY_ID, DEV_ID, NEWS_ID}
+    assert by_id[ALICE_ID] == {
+        "id": ALICE_ID,
+        "title": "Alice Smith",
+        "type": "user",
+        "unread_count": 2,
+        "last_message_date": "2026-12-01T12:05:00+00:00",
+    }
+    assert by_id[BOT_ID]["type"] == "bot"
+    assert by_id[FAMILY_ID]["type"] == "group"
+    assert by_id[DEV_ID]["type"] == "supergroup"
+    assert by_id[NEWS_ID]["type"] == "channel"
+    assert data["dialogs"][0]["id"] == NEWS_ID
+    assert data["truncated"] is False
+
+
+async def test_list_dialogs_unread_only_and_limit(harness: Harness) -> None:
+    unread = await harness.call("list_dialogs", unread_only=True)
+    assert {d["id"] for d in unread["dialogs"]} == {ALICE_ID, DEV_ID, NEWS_ID}
+    limited = await harness.call("list_dialogs", limit=2)
+    assert limited["count"] == 2
+    assert harness.client.calls[-1] == ("iter_dialogs", {"limit": 2})
+
+
+async def test_get_messages_fields_and_media(harness: Harness) -> None:
+    data = await harness.call("get_messages", chat_id=ALICE_ID)
+    assert data["chat"] == {"id": ALICE_ID, "title": "Alice Smith", "type": "user", "username": "alice"}
+    assert [m["id"] for m in data["messages"]] == [5, 4, 3, 2, 1]
+    newest = data["messages"][0]
+    assert newest == {
+        "id": 5,
+        "date": "2026-12-01T12:05:00+00:00",
+        "sender": {"id": ALICE_ID, "name": "Alice Smith", "username": "alice"},
+        "text": "смотри фото",
+        "reply_to": 4,
+    }
+    assert data["messages"][1]["media"] == {"type": "photo"}
+    assert data["messages"][3]["out"] is True
+    assert data["has_more"] is False
+    assert data["next_offset_id"] is None
+
+
+async def test_get_messages_describes_documents_without_downloading(harness: Harness) -> None:
+    data = await harness.call("get_messages", chat_id=DEV_ID)
+    by_id = {m["id"]: m for m in data["messages"]}
+    assert by_id[102]["media"] == {"type": "voice", "mime_type": "audio/ogg", "size": 1024, "duration": 7}
+    assert by_id[103]["media"] == {
+        "type": "document",
+        "mime_type": "application/pdf",
+        "size": 2048,
+        "file_name": "report.pdf",
+    }
+    assert by_id[104]["media"]["type"] == "sticker"
+    assert by_id[105]["service"] == "chat_add_user"
+    family = await harness.call("get_messages", chat_id=FAMILY_ID)
+    assert family["messages"][0]["media"] == {"type": "geo"}
+    assert not any("download" in name for name in harness.client.call_names())
+
+
+async def test_get_messages_pagination_with_offset_id(harness: Harness) -> None:
+    first = await harness.call("get_messages", chat_id=ALICE_ID, limit=2)
+    assert [m["id"] for m in first["messages"]] == [5, 4]
+    assert first["has_more"] is True
+    assert first["next_offset_id"] == 4
+
+    second = await harness.call("get_messages", chat_id=ALICE_ID, limit=2, offset_id=first["next_offset_id"])
+    assert [m["id"] for m in second["messages"]] == [3, 2]
+    assert second["next_offset_id"] == 2
+
+    last = await harness.call("get_messages", chat_id=ALICE_ID, limit=2, offset_id=second["next_offset_id"])
+    assert [m["id"] for m in last["messages"]] == [1]
+    assert last["has_more"] is False
+    assert last["next_offset_id"] is None
+
+
+async def test_get_messages_since_stops_at_date(harness: Harness) -> None:
+    data = await harness.call("get_messages", chat_id=ALICE_ID, since="2026-12-01T12:03:00+00:00")
+    assert [m["id"] for m in data["messages"]] == [5, 4, 3]
+    assert data["has_more"] is False
+
+    naive = await harness.call("get_messages", chat_id=ALICE_ID, since="2026-12-01T12:04:00")
+    assert [m["id"] for m in naive["messages"]] == [5, 4]
+
+    moscow = await harness.call("get_messages", chat_id=ALICE_ID, since="2026-12-01T15:04:00+03:00", limit=1)
+    assert [m["id"] for m in moscow["messages"]] == [5]
+    assert moscow["has_more"] is True
+
+
+async def test_get_messages_rejects_bad_since(harness: Harness) -> None:
+    with pytest.raises(ToolError, match="ISO 8601"):
+        await harness.call("get_messages", chat_id=ALICE_ID, since="вчера")
+
+
+async def test_search_global(harness: Harness) -> None:
+    data = await harness.call("search_messages", query="deploy")
+    assert data["scope"] == "global"
+    assert [(m["chat"]["id"], m["id"]) for m in data["messages"]] == [(NEWS_ID, 302), (DEV_ID, 101)]
+    assert ("iter_messages", {"peer": None, "limit": 50, "offset_id": 0, "min_id": 0, "search": "deploy"}) in (
+        harness.client.calls
+    )
+
+
+async def test_search_in_chat(harness: Harness) -> None:
+    data = await harness.call("search_messages", query="deploy", chat_id=DEV_ID, limit=5)
+    assert data["scope"] == "chat"
+    assert data["chat"]["id"] == DEV_ID
+    assert [m["id"] for m in data["messages"]] == [101]
+    assert "chat" not in data["messages"][0]
+
+
+async def test_search_validates_query(harness: Harness) -> None:
+    with pytest.raises(ToolError, match="пуст"):
+        await harness.call("search_messages", query="   ")
+    with pytest.raises(ToolError, match="длиннее"):
+        await harness.call("search_messages", query="x" * 300)
+
+
+async def test_get_unread_returns_only_unread(harness: Harness) -> None:
+    data = await harness.call("get_unread")
+    chats = {c["chat"]["id"]: c for c in data["chats"]}
+    assert set(chats) == {ALICE_ID, DEV_ID, NEWS_ID}
+    assert [m["id"] for m in chats[ALICE_ID]["messages"]] == [5, 4]
+    assert [m["id"] for m in chats[DEV_ID]["messages"]] == [105]
+    assert [m["id"] for m in chats[NEWS_ID]["messages"]] == [303, 302, 301]
+    assert data["chats_with_unread"] == 3
+    assert data["truncated"] is False
+
+
+async def test_get_unread_limit_per_chat(harness: Harness) -> None:
+    data = await harness.call("get_unread", limit_per_chat=1)
+    assert all(len(c["messages"]) == 1 for c in data["chats"])
+    news_call = [kw for name, kw in harness.client.calls if name == "iter_messages" and kw["peer"] == NEWS_ID]
+    assert news_call == [{"peer": NEWS_ID, "limit": 1, "offset_id": 0, "min_id": 300, "search": None}]
+
+
+async def test_get_chat_info_supergroup(harness: Harness) -> None:
+    data = await harness.call("get_chat_info", chat_id=DEV_ID)
+    assert data["chat"]["type"] == "supergroup"
+    assert data["description"] == "Dev chat"
+    assert data["participants_count"] == 3
+    assert [p["id"] for p in data["participants"]] == [10, 11, 1]
+    assert data["participants"][1]["bot"] is True
+    assert data["participants_truncated"] is False
+    assert ("get_participants", {"peer": DEV_ID, "limit": 200}) in harness.client.calls
+
+
+async def test_get_chat_info_channel_without_admin_rights(harness: Harness) -> None:
+    data = await harness.call("get_chat_info", chat_id=NEWS_ID)
+    assert data["description"] == "News channel"
+    assert "participants" not in data
+    assert "ChatAdminRequiredError" in data["participants_note"]
+
+
+async def test_get_chat_info_group_and_user(harness: Harness) -> None:
+    group = await harness.call("get_chat_info", chat_id=FAMILY_ID)
+    assert group["description"] == "Family chat"
+    assert group["participants_count"] == 2
+    user = await harness.call("get_chat_info", chat_id=ALICE_ID)
+    assert user["description"] == "Alice bio"
+    assert "participants" not in user
+
+
+async def test_unknown_chat_is_a_clear_error(harness: Harness) -> None:
+    with pytest.raises(ToolError, match="не найден"):
+        await harness.call("get_messages", chat_id=999999)
+
+
+async def test_cold_entity_cache_is_warmed_once() -> None:
+    client = FakeTelegramClient()
+    client.cached = set()
+    harness = make_harness(client)
+    data = await harness.call("get_messages", chat_id=ALICE_ID, limit=1)
+    assert data["messages"][0]["sender"]["id"] == ALICE.id
+    names = client.call_names()
+    assert names.count("get_dialogs") == 1
+    assert names.count("get_entity") == 2
+
+
+async def test_reconnects_when_disconnected(harness: Harness) -> None:
+    harness.client.connected = False
+    await harness.call("list_dialogs", limit=1)
+    assert harness.client.call_names()[0] == "connect"
+
+
+async def test_tools_never_login_mark_read_or_write(harness: Harness) -> None:
+    await harness.call("list_dialogs", unread_only=True)
+    await harness.call("get_messages", chat_id=ALICE_ID)
+    await harness.call("search_messages", query="deploy")
+    await harness.call("search_messages", query="deploy", chat_id=DEV_ID)
+    await harness.call("get_unread")
+    for chat_id in (ALICE_ID, FAMILY_ID, DEV_ID, NEWS_ID):
+        await harness.call("get_chat_info", chat_id=chat_id)
+    assert harness.client.calls
+    assert harness.client.forbidden_calls() == []
+
+
+async def test_fake_records_forbidden_calls() -> None:
+    client = FakeTelegramClient()
+    await client.send_read_acknowledge(ALICE)
+    await client.start()
+    assert client.forbidden_calls() == ["send_read_acknowledge", "start"]
+
+
+async def test_unknown_basic_group_is_a_clear_error(harness: Harness) -> None:
+    with pytest.raises(ToolError, match="не найден"):
+        await harness.call("get_messages", chat_id=-555)
+    with pytest.raises(ToolError, match="не найден"):
+        await harness.call("get_chat_info", chat_id=-555)
+
+
+async def test_get_unread_skips_own_outgoing_messages() -> None:
+    messages = [
+        make_message(ALICE, 1, "старое", sender=ALICE, minutes=1),
+        make_message(ALICE, 2, "прочитано", sender=ALICE, minutes=2),
+        make_message(ALICE, 3, "раз", sender=ALICE, minutes=3),
+        make_message(ALICE, 4, "два", sender=ALICE, minutes=4),
+        make_message(ALICE, 5, "мой ответ", sender=ME, minutes=5, out=True),
+        make_message(ALICE, 6, "три", sender=ALICE, minutes=6),
+    ]
+    client = FakeTelegramClient([FakeChat(ALICE, messages, unread_count=3, read_inbox_max_id=2)])
+    harness = make_harness(client)
+    everything = await harness.call("get_unread")
+    assert [m["id"] for m in everything["chats"][0]["messages"]] == [6, 4, 3]
+    limited = await harness.call("get_unread", limit_per_chat=2)
+    assert [m["id"] for m in limited["chats"][0]["messages"]] == [6, 4]
+
+
+async def test_get_unread_lists_chats_over_the_cap(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tg_mcp.tools.MAX_UNREAD_CHATS", 2)
+    data = await harness.call("get_unread")
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID, DEV_ID]
+    assert data["skipped_chats"] == [{"id": ALICE_ID, "title": "Alice Smith", "unread_count": 2}]
+    assert data["truncated"] is True
+
+
+async def test_get_unread_without_skipped_chats_has_no_skipped_list(harness: Harness) -> None:
+    data = await harness.call("get_unread")
+    assert "skipped_chats" not in data
+    assert "interrupted" not in data

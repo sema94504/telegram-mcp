@@ -1,0 +1,147 @@
+import asyncio
+from collections.abc import AsyncIterator
+from typing import Any
+
+import pytest
+from conftest import ALICE, ALICE_ID, DEV_ID, NEWS_ID, FakeTelegramClient, make_harness
+from mcp.server.mcpserver.exceptions import ToolError
+
+from tg_mcp.telegram import RequestTimeout, TelegramGateway
+
+
+async def test_short_flood_wait_sleeps_and_retries_once() -> None:
+    harness = make_harness()
+    harness.client.flood["iter_messages"] = [5]
+    data = await harness.call("get_messages", chat_id=ALICE_ID, limit=2)
+    assert [m["id"] for m in data["messages"]] == [5, 4]
+    assert harness.sleep.calls == [5]
+    assert harness.client.call_names().count("iter_messages") == 2
+
+
+async def test_long_flood_wait_returns_clear_error_without_sleeping() -> None:
+    harness = make_harness()
+    harness.client.flood["iter_dialogs"] = [3600]
+    with pytest.raises(ToolError, match="повторите через 3600 с"):
+        await harness.call("list_dialogs")
+    assert harness.sleep.calls == []
+
+
+async def test_repeated_flood_wait_gives_up_after_one_retry() -> None:
+    harness = make_harness()
+    harness.client.flood["iter_messages"] = [3, 4]
+    with pytest.raises(ToolError, match="FloodWait.*через 4 с"):
+        await harness.call("search_messages", query="deploy", chat_id=DEV_ID)
+    assert harness.sleep.calls == [3]
+
+
+async def test_flood_wait_threshold_comes_from_settings() -> None:
+    harness = make_harness(FLOOD_WAIT_MAX=2)
+    harness.client.flood["get_entity"] = [3]
+    with pytest.raises(ToolError, match="через 3 с"):
+        await harness.call("get_chat_info", chat_id=DEV_ID)
+    assert harness.sleep.calls == []
+
+
+async def test_flood_wait_on_full_info_request_is_handled() -> None:
+    harness = make_harness()
+    harness.client.flood["GetFullChannelRequest"] = [1]
+    data = await harness.call("get_chat_info", chat_id=DEV_ID)
+    assert data["description"] == "Dev chat"
+    assert harness.sleep.calls == [1]
+
+
+async def test_flood_wait_budget_is_shared_by_one_tool_call() -> None:
+    harness = make_harness(FLOOD_WAIT_MAX=30)
+    harness.client.flood["get_entity"] = [20]
+    harness.client.flood["GetFullChannelRequest"] = [20]
+    with pytest.raises(ToolError, match="повторите через 20 с"):
+        await harness.call("get_chat_info", chat_id=DEV_ID)
+    assert harness.sleep.calls == [20]
+
+    harness.client.flood["get_entity"] = [20]
+    data = await harness.call("get_chat_info", chat_id=DEV_ID)
+    assert data["description"] == "Dev chat"
+    assert harness.sleep.calls == [20, 20]
+
+
+async def test_flood_wait_longer_than_time_left_is_not_awaited() -> None:
+    harness = make_harness(FLOOD_WAIT_MAX=30, TOOL_TIMEOUT=10)
+    harness.client.flood["iter_messages"] = [20]
+    with pytest.raises(ToolError, match="повторите через 20 с"):
+        await harness.call("get_messages", chat_id=ALICE_ID)
+    assert harness.sleep.calls == []
+
+
+async def test_flood_wait_sleep_does_not_hold_the_semaphore() -> None:
+    client = FakeTelegramClient()
+    client.connected = True
+    client.flood["iter_messages"] = [5]
+    concurrent: list[int] = []
+
+    async def sleep(seconds: float) -> None:
+        concurrent.append(len(await asyncio.wait_for(gateway.dialogs(1), 1)))
+
+    gateway = TelegramGateway(client, allowed_chats=None, flood_wait_max=30, max_concurrency=1, sleep=sleep)
+    messages, _ = await gateway.history(ALICE, 2)
+    assert [m.id for m in messages] == [5, 4]
+    assert concurrent == [1]
+
+
+async def test_tool_timeout_returns_clear_error() -> None:
+    harness = make_harness(tool_timeout=0.2)
+    harness.client.hang.add("iter_dialogs")
+    async with asyncio.timeout(5):
+        with pytest.raises(ToolError, match="TOOL_TIMEOUT"):
+            await harness.call("list_dialogs")
+
+
+async def test_single_telegram_request_has_its_own_timeout() -> None:
+    harness = make_harness(request_timeout=0.1)
+    harness.client.hang.add("get_entity")
+    async with asyncio.timeout(5):
+        with pytest.raises(ToolError, match="не ответил за"):
+            await harness.call("get_messages", chat_id=ALICE_ID)
+
+
+async def test_get_unread_returns_partial_result_when_flood_budget_is_spent() -> None:
+    harness = make_harness(FLOOD_WAIT_MAX=30)
+    harness.client.flood["iter_messages"] = [20, None, 20]
+    data = await harness.call("get_unread")
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID]
+    assert data["skipped_chats"] == [
+        {"id": DEV_ID, "title": "Dev", "unread_count": 1},
+        {"id": ALICE_ID, "title": "Alice Smith", "unread_count": 2},
+    ]
+    assert data["truncated"] is True
+    assert data["retry_after"] == 20
+    assert "FloodWait" in data["interrupted"]
+    assert harness.sleep.calls == [20]
+
+
+async def test_get_unread_returns_partial_result_before_tool_timeout() -> None:
+    harness = make_harness(tool_timeout=0.3)
+    harness.client.hang_peers.add(DEV_ID)
+    async with asyncio.timeout(5):
+        data = await harness.call("get_unread")
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID]
+    assert [c["id"] for c in data["skipped_chats"]] == [DEV_ID, ALICE_ID]
+    assert data["truncated"] is True
+    assert "TOOL_TIMEOUT" in data["interrupted"]
+
+
+async def test_walking_all_dialogs_gets_a_longer_timeout_than_one_request() -> None:
+    client = FakeTelegramClient()
+    client.connected = True
+    original = client.iter_dialogs
+
+    async def slow_iter_dialogs(limit: int | None = None) -> AsyncIterator[Any]:
+        await asyncio.sleep(0.15)
+        async for dialog in original(limit=limit):
+            yield dialog
+
+    client.iter_dialogs = slow_iter_dialogs
+    client.hang.add("iter_messages")
+    gateway = TelegramGateway(client, allowed_chats=None, flood_wait_max=30, request_timeout=0.1)
+    assert len(await gateway.unread_dialogs()) == 3
+    with pytest.raises(RequestTimeout):
+        await gateway.history(ALICE, 1)

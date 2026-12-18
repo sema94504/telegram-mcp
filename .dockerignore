@@ -1,0 +1,13 @@
+.env
+*.session
+*.session-journal
+.venv
+.git
+.claude
+.pytest_cache
+**/__pycache__
+**/*.pyc
+tests
+Caddyfile
+docker-compose.yml
+.ruff_cache

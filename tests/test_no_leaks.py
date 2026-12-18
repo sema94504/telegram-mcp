@@ -1,0 +1,129 @@
+import io
+import logging
+from collections.abc import Iterator
+
+import pytest
+from conftest import (
+    API_HASH,
+    DEV,
+    DEV_ID,
+    INITIALIZE,
+    MCP_HEADERS,
+    SECRET,
+    SESSION,
+    FakeChat,
+    FakeTelegramClient,
+    http_client,
+    make_harness,
+    make_message,
+    make_settings,
+    rpc,
+)
+from mcp.server.mcpserver.exceptions import ToolError
+
+from tg_mcp.logging_setup import QUIET_LOGGERS, RedactingFormatter, setup_logging
+
+MESSAGE_TEXT = "Совершенно-секретный-текст-сообщения-4242"
+QUERY = "секретный-поисковый-запрос-9393"
+DESCRIPTION = "Секретное-описание-чата-7171"
+
+
+def leaky_client() -> FakeTelegramClient:
+    chat = FakeChat(
+        DEV,
+        [make_message(DEV, 1, f"{MESSAGE_TEXT} {QUERY}", minutes=1)],
+        unread_count=1,
+        about=DESCRIPTION,
+        participants=[],
+    )
+    return FakeTelegramClient([chat])
+
+
+@pytest.fixture
+def restore_logging() -> Iterator[None]:
+    root = logging.getLogger()
+    saved = {name: logging.getLogger(name).level for name in ("", *QUIET_LOGGERS)}
+    saved_handlers = list(root.handlers)
+    yield
+    for name, level in saved.items():
+        logging.getLogger(name).setLevel(level)
+    for handler in list(root.handlers):
+        if handler not in saved_handlers:
+            root.removeHandler(handler)
+    for handler in saved_handlers:
+        if handler not in root.handlers:
+            root.addHandler(handler)
+
+
+@pytest.fixture
+def debug_logging(restore_logging: None) -> None:
+    setup_logging("DEBUG", make_settings().secrets())
+
+
+def assert_clean(text: str) -> None:
+    for secret in (MESSAGE_TEXT, QUERY, DESCRIPTION, SESSION, SECRET, API_HASH):
+        assert secret not in text
+
+
+async def test_tool_calls_do_not_log_texts_queries_or_secrets(
+    debug_logging: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    harness = make_harness(leaky_client())
+    harness.client.flood["iter_messages"] = [1]
+    await harness.call("get_messages", chat_id=DEV_ID)
+    await harness.call("search_messages", query=QUERY)
+    await harness.call("search_messages", query=QUERY, chat_id=DEV_ID)
+    await harness.call("get_unread")
+    await harness.call("get_chat_info", chat_id=DEV_ID)
+    await harness.call("list_dialogs")
+    with pytest.raises(ToolError):
+        await harness.call("get_messages", chat_id=DEV_ID, since=MESSAGE_TEXT)
+
+    assert "tool=search_messages" in caplog.text
+    assert f"query_len={len(QUERY)}" in caplog.text
+    assert "flood wait" in caplog.text
+    assert_clean(caplog.text)
+
+
+async def test_http_requests_do_not_log_secret_path_or_texts(
+    debug_logging: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    async with http_client(leaky_client(), LOG_LEVEL="DEBUG") as (http, _):
+        path = f"/mcp/{SECRET}"
+        await http.post(path, headers=MCP_HEADERS, json=INITIALIZE)
+        await http.post(
+            path,
+            headers=MCP_HEADERS,
+            json=rpc("tools/call", {"name": "search_messages", "arguments": {"query": QUERY}}, request_id=2),
+        )
+        await http.post(path, headers={**MCP_HEADERS, "Host": "evil.example.org"}, json=INITIALIZE)
+        await http.post(f"/mcp/{SECRET}x", headers=MCP_HEADERS, json=INITIALIZE)
+    assert "tool=search_messages" in caplog.text
+    assert_clean(caplog.text)
+
+
+def test_redacting_formatter_masks_secrets_in_foreign_log_lines() -> None:
+    record = logging.LogRecord("uvicorn.error", logging.ERROR, __file__, 1, "bad request %s", (f"/mcp/{SECRET}",), None)
+    assert RedactingFormatter("%(message)s", [SECRET, SESSION]).format(record) == "bad request /mcp/***"
+
+
+def test_settings_repr_hides_secrets() -> None:
+    assert_clean(repr(make_settings(MCP_API_KEY="a" * 40)))
+
+
+def test_traceback_with_secrets_is_redacted_in_log_output(restore_logging: None) -> None:
+    setup_logging("INFO", make_settings().secrets())
+    stream = io.StringIO()
+    handler = logging.getLogger().handlers[0]
+    assert isinstance(handler, logging.StreamHandler)
+    handler.setStream(stream)
+    try:
+        raise RuntimeError(f"bad path /mcp/{SECRET} session {SESSION}")
+    except RuntimeError:
+        logging.getLogger("uvicorn.error").exception("Exception in ASGI application")
+    output = stream.getvalue()
+    assert "RuntimeError: bad path /mcp/*** session ***" in output
+    assert "Exception in ASGI application" in output
+    assert_clean(output)

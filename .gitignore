@@ -1,0 +1,11 @@
+.env
+*.session
+*.session-journal
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+.ruff_cache/
+.claude/
