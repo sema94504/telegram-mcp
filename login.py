@@ -41,9 +41,10 @@ def upsert_env(text: str, values: dict[str, str]) -> str:
 def write_env_file(path: Path, values: dict[str, str]) -> None:
     # In place, not via rename: the file may be a single-file bind mount into a container.
     text = path.read_text(encoding="utf-8") if path.exists() else ""
-    with path.open("w", encoding="utf-8") as f:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(upsert_env(text, values))
-    path.chmod(0o600)
 
 
 async def main(argv: list[str] | None = None) -> int:
