@@ -14,6 +14,7 @@ from conftest import (
     make_message,
 )
 from mcp.server.mcpserver.exceptions import ToolError
+from telethon import errors
 
 
 async def test_list_dialogs_fields(harness: Harness) -> None:
@@ -257,4 +258,13 @@ async def test_get_unread_lists_chats_over_the_cap(harness: Harness, monkeypatch
 async def test_get_unread_without_skipped_chats_has_no_skipped_list(harness: Harness) -> None:
     data = await harness.call("get_unread")
     assert "skipped_chats" not in data
+    assert "interrupted" not in data
+
+
+async def test_get_unread_skips_chat_with_telegram_error_and_goes_on(harness: Harness) -> None:
+    harness.client.peer_errors[DEV_ID] = errors.ChannelPrivateError(request=None)
+    data = await harness.call("get_unread")
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID, ALICE_ID]
+    assert data["skipped_chats"] == [{"id": DEV_ID, "title": "Dev", "unread_count": 1, "error": "ChannelPrivateError"}]
+    assert data["truncated"] is True
     assert "interrupted" not in data

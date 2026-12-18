@@ -3,6 +3,7 @@ import asyncio
 import pytest
 from conftest import ALICE_ID, DEV_ID, FAMILY_ID, NEWS_ID, FakeTelegramClient, Harness, make_harness
 from mcp.server.mcpserver.exceptions import ToolError
+from telethon import errors
 
 ALLOWED = f"{ALICE_ID},{DEV_ID}"
 
@@ -93,3 +94,16 @@ async def test_search_over_allowed_chats_without_problems_has_no_extra_fields(li
     data = await limited.call("search_messages", query="deploy")
     assert "not_searched_chat_ids" not in data
     assert data["truncated"] is False
+
+
+async def test_search_skips_allowed_chat_with_telegram_error_and_goes_on() -> None:
+    harness = make_harness(ALLOWED_CHATS=f"{ALICE_ID},{DEV_ID},{NEWS_ID}")
+    harness.client.peer_errors[DEV_ID] = errors.ChannelPrivateError(request=None)
+    data = await harness.call("search_messages", query="deploy")
+    assert [m["id"] for m in data["messages"]] == [302]
+    assert data["not_searched_chat_ids"] == [DEV_ID]
+    assert data["chat_errors"] == [{"id": DEV_ID, "error": "ChannelPrivateError"}]
+    assert data["truncated"] is True
+    assert "interrupted" not in data
+    searched = [kw["peer"] for name, kw in harness.client.calls if name == "iter_messages"]
+    assert searched == [NEWS_ID, ALICE_ID]

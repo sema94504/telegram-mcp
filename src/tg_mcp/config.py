@@ -105,8 +105,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     if log_level not in LOG_LEVELS:
         raise ConfigError(f"LOG_LEVEL должен быть одним из: {', '.join(LOG_LEVELS)}")
 
-    domain = env.get("DOMAIN", "").strip() or None
-    hosts = _split(env.get("MCP_ALLOWED_HOSTS", ""))
+    domain = env.get("DOMAIN", "").strip().lower() or None
+    hosts = _split(env.get("MCP_ALLOWED_HOSTS", "").lower())
     if not hosts:
         hosts = ([domain] if domain else []) + list(LOCAL_HOSTS)
 

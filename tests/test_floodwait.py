@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -145,3 +146,64 @@ async def test_walking_all_dialogs_gets_a_longer_timeout_than_one_request() -> N
     assert len(await gateway.unread_dialogs()) == 3
     with pytest.raises(RequestTimeout):
         await gateway.history(ALICE, 1)
+
+
+@pytest.mark.parametrize(
+    "error", [ConnectionError("Connection to Telegram failed 3 time(s)"), OSError(101, "Network is unreachable")]
+)
+async def test_lost_connection_is_reported_as_telegram_unavailable(
+    error: OSError, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness = make_harness()
+    harness.client.peer_errors[ALICE_ID] = error
+    with caplog.at_level(logging.WARNING, logger="tg_mcp"), pytest.raises(ToolError, match="Нет связи с Telegram"):
+        await harness.call("get_messages", chat_id=ALICE_ID)
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_get_unread_returns_partial_result_when_connection_is_lost() -> None:
+    harness = make_harness()
+    harness.client.peer_errors[DEV_ID] = ConnectionError("Connection to Telegram failed 3 time(s)")
+    data = await harness.call("get_unread")
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID]
+    assert [c["id"] for c in data["skipped_chats"]] == [DEV_ID, ALICE_ID]
+    assert data["truncated"] is True
+    assert "Нет связи с Telegram" in data["interrupted"]
+
+
+async def test_concurrent_calls_share_the_semaphore_and_survive_a_failed_reconnect() -> None:
+    client = FakeTelegramClient()
+    active = peak = 0
+    original_get_entity = client.get_entity
+    original_connect = client.connect
+
+    async def slow_get_entity(peer: int) -> Any:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0.01)
+            return await original_get_entity(peer)
+        finally:
+            active -= 1
+
+    async def connect_failing_once() -> None:
+        try:
+            await original_connect()
+        finally:
+            client.connect_error = None
+
+    client.get_entity = slow_get_entity
+    client.connect = connect_failing_once
+    harness = make_harness(client)
+    client.connected = False
+    client.connect_error = ConnectionRefusedError(111, "Connection refused")
+    calls = [harness.call("get_messages", chat_id=ALICE_ID, limit=1) for _ in range(6)]
+    async with asyncio.timeout(5):
+        results = await asyncio.gather(*calls, return_exceptions=True)
+    failures = [str(r) for r in results if isinstance(r, BaseException)]
+    assert len(failures) == 1
+    assert "Нет связи с Telegram" in failures[0]
+    assert [r["messages"][0]["id"] for r in results if isinstance(r, dict)] == [5] * 5
+    assert peak == 2
+    assert client.call_names().count("connect") == 2

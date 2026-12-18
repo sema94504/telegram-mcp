@@ -1,4 +1,5 @@
 .env
+.env.local
 *.session
 *.session-journal
 .venv
@@ -10,4 +11,5 @@
 tests
 Caddyfile
 docker-compose.yml
+docker-compose.proxy.yml
 .ruff_cache

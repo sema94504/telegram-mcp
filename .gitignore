@@ -1,4 +1,5 @@
 .env
+.env.local
 *.session
 *.session-journal
 .venv/

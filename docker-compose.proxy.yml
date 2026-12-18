@@ -1,0 +1,7 @@
+services:
+  app:
+    ports:
+      - "${APP_BIND:?set APP_BIND in .env}:${APP_PORT:?set APP_PORT in .env}:8000"
+
+  caddy:
+    profiles: ["caddy"]

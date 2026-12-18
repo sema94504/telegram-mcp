@@ -226,6 +226,9 @@ class TelegramGateway:
         except TimeoutError:
             logger.warning("telegram op=%s: no response in %ss", op, timeout)
             raise RequestTimeout(timeout) from None
+        except OSError as exc:
+            logger.warning("telegram op=%s: connection lost (%s)", op, type(exc).__name__)
+            raise TelegramUnavailable() from None
 
     async def _run(self, op: str, factory: Callable[[], Awaitable[T]], *, scan: bool = False) -> T:
         budget = _call_budget.get() or CallBudget(float(self._flood_wait_max))

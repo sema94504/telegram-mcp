@@ -1,14 +1,18 @@
 """Интерактивный вход в Telegram: печатает StringSession для переменной TG_SESSION.
 
 Запуск: uv run python login.py (или docker run -it --rm --entrypoint python <образ> login.py)
+С --env-file PATH значения TG_API_ID, TG_API_HASH и TG_SESSION записываются в PATH, на экран
+сессия не выводится.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import os
 import sys
 from getpass import getpass
+from pathlib import Path
 
 from telethon import TelegramClient
 from telethon.sessions import StringSession
@@ -23,7 +27,30 @@ def ask(prompt: str, env: str, *, secret: bool = False) -> str:
     return value
 
 
-async def main() -> int:
+def upsert_env(text: str, values: dict[str, str]) -> str:
+    lines = text.splitlines()
+    pending = dict(values)
+    for i, line in enumerate(lines):
+        key = line.split("=", 1)[0].strip()
+        if "=" in line and key in pending:
+            lines[i] = f"{key}={pending.pop(key)}"
+    lines += [f"{key}={value}" for key, value in pending.items()]
+    return "\n".join(lines) + "\n"
+
+
+def write_env_file(path: Path, values: dict[str, str]) -> None:
+    # In place, not via rename: the file may be a single-file bind mount into a container.
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    with path.open("w", encoding="utf-8") as f:
+        f.write(upsert_env(text, values))
+    path.chmod(0o600)
+
+
+async def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Вход в Telegram и получение TG_SESSION")
+    parser.add_argument("--env-file", type=Path, help="записать TG_API_ID, TG_API_HASH и TG_SESSION в этот файл")
+    args = parser.parse_args(argv)
+
     try:
         api_id = int(ask("api_id (my.telegram.org): ", "TG_API_ID"))
     except ValueError:
@@ -44,6 +71,10 @@ async def main() -> int:
         await client.disconnect()
 
     print(f"\nВход выполнен: {me.first_name} (id {me.id}).", file=sys.stderr)
+    if args.env_file:
+        write_env_file(args.env_file, {"TG_API_ID": str(api_id), "TG_API_HASH": api_hash, "TG_SESSION": session})
+        print(f"TG_API_ID, TG_API_HASH и TG_SESSION записаны в {args.env_file}.", file=sys.stderr)
+        return 0
     print("Строка ниже даёт полный доступ к аккаунту. Храните её как пароль, только в .env:\n", file=sys.stderr)
     print(f"TG_SESSION={session}")
     return 0

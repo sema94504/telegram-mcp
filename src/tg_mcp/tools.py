@@ -65,6 +65,12 @@ def _interruption(tool: str, exc: BaseException, timeout: float) -> dict[str, An
     return info
 
 
+def _chat_error(tool: str, chat_id: int, exc: errors.RPCError) -> str:
+    code = describe_rpc_error(exc)
+    logger.warning("tool=%s chat_id=%s error=rpc:%s: skipping chat", tool, chat_id, code)
+    return code
+
+
 async def _invoke(
     name: str,
     fields: dict[str, Any],
@@ -186,6 +192,8 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 payload["scope"] = "global"
             else:
                 messages, missing = [], []
+                failed: list[dict[str, Any]] = []
+                not_searched: list[int] = []
                 payload["scope"] = "allowed_chats"
                 pending = sorted(gateway.allowed_chats)
                 for index, allowed_id in enumerate(pending):
@@ -197,12 +205,19 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                         missing.append(allowed_id)
                     except INTERRUPTIONS as exc:
                         payload.update(_interruption("search_messages", exc, timeout))
-                        payload["not_searched_chat_ids"] = pending[index:]
+                        not_searched.extend(pending[index:])
                         break
+                    except errors.RPCError as exc:
+                        failed.append({"id": allowed_id, "error": _chat_error("search_messages", allowed_id, exc)})
+                        not_searched.append(allowed_id)
                 messages.sort(key=lambda m: m.date or EPOCH, reverse=True)
                 messages = messages[:effective]
                 if missing:
                     payload["chats_not_found"] = missing
+                if not_searched:
+                    payload["not_searched_chat_ids"] = not_searched
+                if failed:
+                    payload["chat_errors"] = failed
             with_chat = chat_id is None
             budget = Budget(max_response, reserve=ENVELOPE_RESERVE + len(to_json(payload)))
             items = budget.fit([message_to_dict(m, max_text, with_chat=with_chat) for m in messages])
@@ -226,21 +241,28 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             refs_reserve = min(len(to_json(refs)), max_response // 4)
             budget = Budget(max_response, reserve=ENVELOPE_RESERVE + refs_reserve)
             chats: list[dict[str, Any]] = []
+            failed: list[dict[str, Any]] = []
             notice: dict[str, Any] = {}
             returned = 0
-            for dialog in dialogs[:MAX_UNREAD_CHATS]:
+            stop = min(len(dialogs), MAX_UNREAD_CHATS)
+            for index, dialog in enumerate(dialogs[:stop]):
                 try:
                     async with gateway.soft_deadline():
                         messages = await gateway.unread_messages(dialog, min(effective, dialog.unread_count))
                 except INTERRUPTIONS as exc:
                     notice = _interruption("get_unread", exc, timeout)
+                    stop = index
                     break
+                except errors.RPCError as exc:
+                    failed.append({**refs[index], "error": _chat_error("get_unread", dialog.id, exc)})
+                    continue
                 block: dict[str, Any] = {
                     "chat": chat_ref(dialog.entity),
                     "unread_count": dialog.unread_count,
                     "messages": [],
                 }
                 if not budget.take(block):
+                    stop = index
                     break
                 block["messages"] = budget.fit([message_to_dict(m, max_text) for m in messages])
                 if len(block["messages"]) < len(messages):
@@ -248,6 +270,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 chats.append(block)
                 returned += len(block["messages"])
                 if budget.exhausted:
+                    stop = index + 1
                     break
             payload = {
                 "chats": chats,
@@ -256,7 +279,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 "limit_per_chat": effective,
                 "truncated": budget.exhausted or len(chats) < len(dialogs),
             }
-            skipped = refs[len(chats) :]
+            skipped = failed + refs[stop:]
             if skipped:
                 payload["skipped_chats"] = Budget(budget.remaining + refs_reserve, reserve=0).fit(skipped)
                 if len(payload["skipped_chats"]) < len(skipped):

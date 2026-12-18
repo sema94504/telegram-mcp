@@ -193,6 +193,7 @@ class FakeTelegramClient:
         self.flood: dict[str, list[int | None]] = {}
         self.hang: set[str] = set()
         self.hang_peers: set[int] = set()
+        self.peer_errors: dict[int, BaseException] = {}
         self.cached: set[int] = set(self.chats)
 
     def _record(self, name: str, **kwargs: Any) -> None:
@@ -207,6 +208,8 @@ class FakeTelegramClient:
     async def _enter(self, name: str, peer: int | None = None) -> None:
         if name in self.hang or (peer is not None and peer in self.hang_peers):
             await asyncio.Event().wait()
+        if peer is not None and peer in self.peer_errors:
+            raise self.peer_errors[peer]
         plan = self.flood.get(name)
         if plan:
             seconds = plan.pop(0)

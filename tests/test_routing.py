@@ -122,6 +122,15 @@ async def test_explicit_allowed_hosts_override_domain() -> None:
     assert custom.status_code == 200
 
 
+async def test_host_names_in_config_are_case_insensitive() -> None:
+    async with http_client(DOMAIN=HOST.upper()) as (http, _):
+        by_domain = await http.post(MCP_PATH, headers={**MCP_HEADERS, "Host": HOST}, json=INITIALIZE)
+    async with http_client(MCP_ALLOWED_HOSTS="MCP.Example.NET:8443") as (http, _):
+        explicit = await http.post(MCP_PATH, headers={**MCP_HEADERS, "Host": "mcp.example.net:8443"}, json=INITIALIZE)
+    assert by_domain.status_code == 200
+    assert explicit.status_code == 200
+
+
 async def test_foreign_origin_is_rejected() -> None:
     async with http_client() as (http, _):
         evil = await http.post(MCP_PATH, headers={**MCP_HEADERS, "Origin": "https://evil.example.org"}, json=INITIALIZE)

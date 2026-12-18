@@ -71,6 +71,13 @@ def test_explicit_allowed_hosts() -> None:
     assert settings.allowed_hosts == ("a.example.com", "b.example.com:8443")
 
 
+def test_host_names_are_lowercased() -> None:
+    assert make_settings(DOMAIN="TG.Example.COM").allowed_hosts[0] == "tg.example.com"
+    explicit = make_settings(MCP_ALLOWED_HOSTS="Tg.Polen.Keenetic.PRO, 192.168.1.60:38086")
+    assert explicit.allowed_hosts == ("tg.polen.keenetic.pro", "192.168.1.60:38086")
+    assert "https://tg.polen.keenetic.pro" in explicit.allowed_origins
+
+
 def test_without_domain_only_local_hosts() -> None:
     settings = make_settings(DOMAIN=None)
     assert all("localhost" in h or "127.0.0.1" in h or "::1" in h for h in settings.allowed_hosts)
