@@ -335,6 +335,8 @@ class FakeTelegramClient:
             raise AssertionError("from_user in global search")
         if from_user is not None and isinstance(entity, types.User):
             raise AssertionError("from_user in private chat")
+        if isinstance(from_user, int) and from_user not in self.cached | {ME.id}:
+            raise ValueError(f"Could not find the input entity for PeerUser(user_id={from_user})")
         if from_user is not None and filter is not None and self.filter_from_fails:
             raise errors.RpcCallFailError(request=None)
         sender = ME.id if from_user == "me" else from_user

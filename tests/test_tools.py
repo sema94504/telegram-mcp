@@ -3,6 +3,7 @@ from conftest import (
     ALICE,
     ALICE_ID,
     BOT_ID,
+    DEV,
     DEV_ID,
     FAMILY_ID,
     FORUM,
@@ -318,6 +319,24 @@ async def test_sender_with_media_filter_falls_back_to_local_filter_on_rpc_call_f
     assert message_ids(await harness.call("search_messages", **voice, from_user=10)) == []
     searches = [kw for name, kw in harness.client.calls if name == "iter_messages"]
     assert ["from_user" in kw for kw in searches] == [True, False, True, False]
+
+
+async def test_unresolved_sender_in_group_is_filtered_locally(monkeypatch: pytest.MonkeyPatch) -> None:
+    stranger = types.User(id=77, first_name="Bob", access_hash=107)
+    client = FakeTelegramClient()
+    client.chats[DEV_ID].messages.append(make_message(DEV, 106, "от Боба", sender=stranger, minutes=5))
+    harness = make_harness(client)
+    data = await harness.call("search_messages", chat_id=DEV_ID, from_user=77)
+    assert message_ids(data) == [106]
+    assert data["truncated"] is False
+    searches = [kw for name, kw in client.calls if name == "iter_messages"]
+    assert [kw.get("from_user") for kw in searches] == [77, None]
+    monkeypatch.setattr("tg_mcp.telegram.GLOBAL_SCAN_LIMIT", 1)
+    capped = await harness.call("search_messages", chat_id=DEV_ID, from_user=77)
+    assert capped["messages"] == []
+    assert capped["truncated"] is True
+    assert "scan_note" in capped
+    assert client.forbidden_calls() == []
 
 
 def test_media_filters_cover_design_list() -> None:

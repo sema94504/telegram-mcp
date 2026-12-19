@@ -417,10 +417,12 @@ class TelegramGateway:
         local = from_user is not None and (entity is None or isinstance(entity, types.User))
         try:
             found, capped = await self._run("search", lambda: collect(local), scan=local)
-        except errors.RpcCallFailError:
-            if local or from_user is None or media is None:
+        except (errors.RpcCallFailError, ValueError) as exc:
+            rpc_fail = isinstance(exc, errors.RpcCallFailError)
+            if local or from_user is None or (rpc_fail and media is None):
                 raise
-            logger.warning("telegram op=search: RPC_CALL_FAIL with sender and media filter, filtering sender locally")
+            reason = "RPC_CALL_FAIL with sender and media filter" if rpc_fail else "sender not resolved"
+            logger.warning("telegram op=search: %s, filtering sender locally", reason)
             found, capped = await self._run("search", lambda: collect(True), scan=True)
         return [m for m in found if self.is_allowed(getattr(m, "chat_id", None))], capped
 
