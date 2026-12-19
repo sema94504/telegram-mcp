@@ -32,6 +32,8 @@ SOFT_DEADLINE_MARGIN = 5.0
 DIALOG_REFRESH_INTERVAL = 60.0
 GLOBAL_SCAN_LIMIT = 1000
 THREAD_SEARCH_LIMIT = 100
+TRANSCRIBE_POLL_INTERVAL = 2.0
+TRANSCRIBE_MAX_WAIT = 10.0
 
 MEDIA_FILTERS: dict[str, type] = {
     "photo": types.InputMessagesFilterPhotos,
@@ -112,6 +114,14 @@ class DownloadFailed(GatewayError):
         super().__init__(f"Telegram не отдал файл сообщения {message_id}: повторите вызов")
 
 
+class TranscriptionUnavailable(GatewayError):
+    def __init__(self, code: str) -> None:
+        super().__init__(
+            f"Расшифровка недоступна: Telegram вернул {code}. "
+            "Нужен Telegram Premium; у аккаунтов без него расшифровки ограничены"
+        )
+
+
 class StartupError(RuntimeError):
     pass
 
@@ -177,6 +187,12 @@ class TopicInfo:
     unread_count: int
     last_message_date: datetime | None
     closed: bool
+
+
+@dataclass
+class Transcription:
+    text: str
+    pending: bool
 
 
 @dataclass
@@ -450,6 +466,24 @@ class TelegramGateway:
         if not data:
             raise DownloadFailed(message.id)
         return data
+
+    async def _transcribe_once(self, entity: Any, message_id: int) -> Any:
+        request = functions.messages.TranscribeAudioRequest(peer=entity, msg_id=message_id)
+        try:
+            return await self._run("transcribe_audio", lambda: self._client(request))
+        except errors.RPCError as exc:
+            raise TranscriptionUnavailable(describe_rpc_error(exc)) from None
+
+    async def transcribe(self, entity: Any, message_id: int) -> Transcription:
+        result = await self._transcribe_once(entity, message_id)
+        deadline = self.soft_deadline().when()
+        loop = asyncio.get_running_loop()
+        for _ in range(int(TRANSCRIBE_MAX_WAIT / TRANSCRIBE_POLL_INTERVAL)):
+            if not result.pending or (deadline is not None and deadline - loop.time() <= TRANSCRIBE_POLL_INTERVAL):
+                break
+            await self._sleep(TRANSCRIBE_POLL_INTERVAL)
+            result = await self._transcribe_once(entity, message_id)
+        return Transcription(result.text or "", bool(result.pending))
 
     async def self_id(self) -> int:
         if self._self_id is None:

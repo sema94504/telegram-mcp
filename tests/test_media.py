@@ -17,7 +17,9 @@ from conftest import (
     JPEG,
     PDF,
     PNG,
+    ROUND,
     STICKER,
+    VOICE,
     FakeChat,
     FakeTelegramClient,
     Harness,
@@ -29,7 +31,8 @@ from conftest import (
 )
 from mcp.server.mcpserver.exceptions import ToolError
 from pypdf import PdfReader, PdfWriter
-from telethon.tl import types
+from telethon import errors, utils
+from telethon.tl import functions, types
 
 from tg_mcp import media
 from tg_mcp.media import (
@@ -45,8 +48,16 @@ from tg_mcp.media import (
 )
 
 
-def media_harness(media: Any, *, files: dict[int, bytes] | None = None, **env: Any) -> Harness:
-    chat = FakeChat(DEV, [make_message(DEV, 1, "", sender=ALICE, media=media)], files=files or {})
+def media_harness(
+    media: Any,
+    *,
+    files: dict[int, bytes] | None = None,
+    transcripts: dict[int, list[tuple[str, bool]]] | None = None,
+    **env: Any,
+) -> Harness:
+    chat = FakeChat(
+        DEV, [make_message(DEV, 1, "", sender=ALICE, media=media)], files=files or {}, transcripts=transcripts or {}
+    )
     return make_harness(FakeTelegramClient([chat]), **env)
 
 
@@ -521,3 +532,96 @@ async def test_cancelled_pdf_call_keeps_the_slot_until_its_child_ends(monkeypatc
 
 def test_fix_surrogates() -> None:
     assert fix_surrogates("a\ud83d\ude00b\ud800c") == "a\U0001f600b\ufffdc"
+
+
+async def test_voice_transcription_ready_at_once() -> None:
+    h = media_harness(VOICE, transcripts={1: [("привет мир", False)]})
+    data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert (data["type"], data["status"], data["text"], data["duration"]) == ("voice", "done", "привет мир", 7)
+    assert "download_media" not in h.client.call_names()
+    assert h.client.forbidden_calls() == []
+
+
+async def test_transcription_answer_fields() -> None:
+    h = media_harness(ROUND, transcripts={1: [("готово", False)]})
+    data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert data["chat"]["id"] == DEV_ID
+    assert {k: v for k, v in data.items() if k != "chat"} == {
+        "message_id": 1,
+        "type": "video_note",
+        "duration": 5,
+        "status": "done",
+        "text": "готово",
+    }
+    request = h.client.requests[-1]
+    assert isinstance(request, functions.messages.TranscribeAudioRequest)
+    assert (utils.get_peer_id(request.peer), request.msg_id) == (DEV_ID, 1)
+    assert h.sleep.calls == []
+
+
+async def test_pending_transcription_is_polled() -> None:
+    h = media_harness(ROUND, transcripts={1: [("", True), ("готово", False)]})
+    data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert (data["type"], data["status"], data["text"]) == ("video_note", "done", "готово")
+    assert h.sleep.calls == [2.0]
+    assert h.client.call_names().count("TranscribeAudioRequest") == 2
+
+
+async def test_transcription_still_pending_is_not_an_error() -> None:
+    h = media_harness(VOICE, transcripts={1: [("част", True)]})
+    data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert data["status"] == "pending"
+    assert "повторите" in data["hint"]
+    assert sum(h.sleep.calls) <= 10.0
+    assert h.client.call_names().count("TranscribeAudioRequest") <= 6
+
+
+@pytest.mark.parametrize(("tool_timeout", "status", "sleeps"), [(2.0, "pending", []), (3.0, "done", [2.0])])
+async def test_transcription_is_not_polled_past_the_call_deadline(
+    tool_timeout: float, status: str, sleeps: list[float]
+) -> None:
+    h = media_harness(VOICE, transcripts={1: [("", True), ("готово", False)]}, tool_timeout=tool_timeout)
+    data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert data["status"] == status
+    assert h.sleep.calls == sleeps
+
+
+async def test_transcription_without_premium_is_a_clear_error() -> None:
+    h = media_harness(VOICE)
+    h.client.op_errors["TranscribeAudioRequest"] = errors.PremiumAccountRequiredError(request=None)
+    with pytest.raises(ToolError, match="PremiumAccountRequiredError.*Premium"):
+        await h.call("get_media", chat_id=DEV_ID, message_id=1)
+
+
+async def test_transcription_error_code_is_reported() -> None:
+    h = media_harness(VOICE)
+    h.client.op_errors["TranscribeAudioRequest"] = errors.BadRequestError(None, "TRANSCRIPTION_FAILED")
+    with pytest.raises(ToolError, match="Расшифровка недоступна: Telegram вернул TRANSCRIPTION_FAILED"):
+        await h.call("get_media", chat_id=DEV_ID, message_id=1)
+
+
+async def test_transcription_flood_wait_is_reported() -> None:
+    h = media_harness(VOICE)
+    h.client.flood["TranscribeAudioRequest"] = [10_000]
+    with pytest.raises(ToolError, match="FloodWait"):
+        await h.call("get_media", chat_id=DEV_ID, message_id=1)
+
+
+async def test_voice_size_is_not_checked() -> None:
+    h = media_harness(VOICE, transcripts={1: [("привет", False)]}, MEDIA_MAX_BYTES=1000)
+    assert (await h.call("get_media", chat_id=DEV_ID, message_id=1))["text"] == "привет"
+
+
+async def test_long_transcription_is_cut_to_response_budget() -> None:
+    h = media_harness(VOICE, transcripts={1: [("x" * 20_000, False)]}, MAX_RESPONSE_CHARS=5000, MAX_TEXT_CHARS=1000)
+    raw = await h.raw("get_media", chat_id=DEV_ID, message_id=1)
+    data = json.loads(raw)
+    assert 3000 < len(raw) <= 5000
+    assert (data["status"], data["truncated"]) == ("done", True)
+
+
+async def test_transcription_log_has_status_and_length_but_no_text(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    await media_harness(VOICE, transcripts={1: [("привет мир", False)]}).call("get_media", chat_id=DEV_ID, message_id=1)
+    assert f"tool=get_media chat_id={DEV_ID} message_id=1 kind=voice status=done text_len=10 " in caplog.text
+    assert "привет" not in caplog.text

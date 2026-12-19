@@ -36,6 +36,8 @@ PDF_TOO_HEAVY = "PDF не удалось разобрать: превышен п
 PDF_BUSY = "Другой PDF ещё разбирается, повторите позже"
 PDF_CONCURRENCY = 1
 PDF_SLOTS = asyncio.Semaphore(PDF_CONCURRENCY)
+TRANSCRIBED = frozenset({"voice", "video_note"})
+TRANSCRIPTION_PENDING = "расшифровка ещё готовится, повторите вызов через несколько секунд"
 
 Fetched = tuple[bytes, str, dict[str, Any]]
 
@@ -162,6 +164,24 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             return await pdf_file(meta, data, fields)
         return text_file(meta, data)
 
+    async def transcription(entity: Any, message: Any, info: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+        result = await gateway.transcribe(entity, message.id)
+        status = fields["status"] = "pending" if result.pending else "done"
+        fields["text_len"] = len(result.text)
+        answer = {
+            "chat": chat_ref(entity),
+            "message_id": message.id,
+            "type": info["type"],
+            "duration": info.get("duration"),
+            "status": status,
+        }
+        hint = {"hint": TRANSCRIPTION_PENDING} if result.pending else {}
+        text, cut = fit_text({**answer, **hint}, result.text)
+        answer = {**answer, "text": text, **hint}
+        if cut:
+            answer["truncated"] = True
+        return answer
+
     async def get_media(
         chat_id: Annotated[int, Field(description=CHAT_ID_HELP)],
         message_id: Annotated[int, Field(description=MESSAGE_ID_HELP)],
@@ -177,6 +197,8 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
                 raise ToolError("В сообщении нет медиа")
             kind = fields["kind"] = info["type"]
             document = getattr(message.media, "document", None)
+            if kind in TRANSCRIBED:
+                return [to_json(await transcription(entity, message, info, fields))], 1
             if kind == "photo":
                 data, image_format, details = await photo(message)
             elif isinstance(document, types.Document) and kind != "sticker" and document.mime_type in IMAGE_FORMATS:
@@ -199,6 +221,8 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             "одно изображение за вызов. Фото - наибольший вариант, который хранит Telegram, "
             f"не больше {image_limit} байт. Картинка, отправленная файлом (jpeg, png, gif, webp), - оригинал, "
             "если он не больше этого предела, иначе превью Telegram (preview: true). "
+            "Голосовые и кружки (video_note) - текст расшифровки Telegram (нужен Telegram Premium): "
+            "status done или pending; при pending повторите вызов через несколько секунд. "
             f"PDF - извлечённый текст (не больше первых {PDF_MAX_PAGES} страниц) и число страниц (pages); "
             "у скана без текстового слоя text пустой и есть note. "
             "Текстовые файлы (text/*, .txt, .md, .csv, .json, .log) - текст в UTF-8, битые байты заменены. "

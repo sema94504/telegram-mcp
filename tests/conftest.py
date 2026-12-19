@@ -153,6 +153,7 @@ JPEG = b"\xff\xd8\xff\xe0fake-jpeg"
 PNG = b"\x89PNG\r\n\x1a\nfake-png"
 PHOTO = types.MessageMediaPhoto(photo=types.PhotoEmpty(id=1))
 VOICE = document(types.DocumentAttributeAudio(duration=7, voice=True), mime="audio/ogg")
+ROUND = document(types.DocumentAttributeVideo(duration=5, w=240, h=240, round_message=True), mime="video/mp4")
 PDF = document(types.DocumentAttributeFilename(file_name="report.pdf"), mime="application/pdf", size=2048)
 STICKER = document(types.DocumentAttributeSticker(alt="x", stickerset=types.InputStickerSetEmpty()), mime="image/webp")
 GEO = types.MessageMediaGeo(geo=types.GeoPoint(long=1.0, lat=2.0, access_hash=0))
@@ -212,6 +213,7 @@ class FakeChat:
     topics: list[Any] = field(default_factory=list)
     discussion: dict[int, tuple[int, list[int]]] = field(default_factory=dict)
     files: dict[int, bytes] = field(default_factory=dict)
+    transcripts: dict[int, list[tuple[str, bool]]] = field(default_factory=dict)
 
     @property
     def peer_id(self) -> int:
@@ -346,6 +348,7 @@ class FakeTelegramClient:
         self.hang: set[str] = set()
         self.hang_peers: set[int] = set()
         self.peer_errors: dict[int, BaseException] = {}
+        self.op_errors: dict[str, BaseException] = {}
         self.cached: set[int] = set(self.chats)
         self.filter_from_fails = False
         self.requests: list[Any] = []
@@ -364,6 +367,8 @@ class FakeTelegramClient:
             await asyncio.Event().wait()
         if peer is not None and peer in self.peer_errors:
             raise self.peer_errors[peer]
+        if name in self.op_errors:
+            raise self.op_errors[name]
         plan = self.flood.get(name)
         if plan:
             seconds = plan.pop(0)
@@ -558,7 +563,14 @@ class FakeTelegramClient:
             return self._search(request)
         if isinstance(request, functions.messages.GetDiscussionMessageRequest):
             return self._discussion(request)
+        if isinstance(request, functions.messages.TranscribeAudioRequest):
+            return self._transcribe(request)
         raise AssertionError(f"unexpected request {name}")
+
+    def _transcribe(self, request: functions.messages.TranscribeAudioRequest) -> Any:
+        answers = self.chats[utils.get_peer_id(request.peer)].transcripts[request.msg_id]
+        text, pending = answers.pop(0) if len(answers) > 1 else answers[0]
+        return SimpleNamespace(transcription_id=1, text=text, pending=pending)
 
     def _discussion(self, request: functions.messages.GetDiscussionMessageRequest) -> Any:
         chat = self.chats[utils.get_peer_id(request.peer)]

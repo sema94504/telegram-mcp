@@ -10,8 +10,10 @@ from conftest import (
     FORUM_ID,
     INITIALIZE,
     MCP_HEADERS,
+    ROUND,
     SECRET,
     SESSION,
+    VOICE,
     FakeChat,
     FakeTelegramClient,
     document,
@@ -34,6 +36,7 @@ DESCRIPTION = "Секретное-описание-чата-7171"
 FILE_TEXT = "секретное-содержимое-файла-5151"
 PDF_TEXT = "secret-file-content-5151"
 FILE_NAME = "секретное-имя-файла-6161"
+TRANSCRIPT = "секретная-расшифровка-6262"
 
 
 def leaky_client() -> FakeTelegramClient:
@@ -69,7 +72,18 @@ def debug_logging(restore_logging: None) -> None:
 
 
 def assert_clean(text: str) -> None:
-    for secret in (MESSAGE_TEXT, QUERY, DESCRIPTION, FILE_TEXT, PDF_TEXT, FILE_NAME, SESSION, SECRET, API_HASH):
+    for secret in (
+        MESSAGE_TEXT,
+        QUERY,
+        DESCRIPTION,
+        FILE_TEXT,
+        PDF_TEXT,
+        FILE_NAME,
+        TRANSCRIPT,
+        SESSION,
+        SECRET,
+        API_HASH,
+    ):
         assert secret not in text
 
 
@@ -140,6 +154,22 @@ async def test_media_files_do_not_log_contents_or_names(
     output = capfd.readouterr()
     assert "EOF marker" not in output.err
     assert_clean(output.out + output.err)
+
+
+async def test_transcriptions_are_not_logged(debug_logging: None, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    chat = FakeChat(
+        DEV,
+        [make_message(DEV, 1, media=VOICE), make_message(DEV, 2, media=ROUND)],
+        transcripts={1: [(TRANSCRIPT, False)], 2: [(TRANSCRIPT, True)]},
+    )
+    harness = make_harness(FakeTelegramClient([chat]))
+    assert (await harness.call("get_media", chat_id=DEV_ID, message_id=1))["text"] == TRANSCRIPT
+    assert (await harness.call("get_media", chat_id=DEV_ID, message_id=2))["status"] == "pending"
+
+    assert f"text_len={len(TRANSCRIPT)}" in caplog.text
+    assert "status=pending" in caplog.text
+    assert_clean(caplog.text)
 
 
 async def test_http_requests_do_not_log_secret_path_or_texts(
