@@ -1,11 +1,14 @@
 import io
 import logging
 import struct
-from collections.abc import Iterator
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Iterator
 
 import pytest
 from conftest import (
     API_HASH,
+    BOT_TOKEN,
     DEV,
     DEV_ID,
     FORUM_ID,
@@ -21,6 +24,7 @@ from conftest import (
     document,
     forum_chat,
     http_client,
+    make_env,
     make_harness,
     make_message,
     make_pdf,
@@ -32,6 +36,8 @@ from telethon import TelegramClient, errors
 from telethon.sessions import StringSession
 from telethon.tl import functions, types
 
+from tg_mcp.alerts import Alerter
+from tg_mcp.config import ConfigError, load_settings
 from tg_mcp.logging_setup import QUIET_LOGGERS, RedactingFormatter, setup_logging
 
 MESSAGE_TEXT = "Совершенно-секретный-текст-сообщения-4242"
@@ -107,6 +113,7 @@ def assert_clean(text: str) -> None:
         SESSION,
         SECRET,
         API_HASH,
+        BOT_TOKEN,
     ):
         assert secret not in text
 
@@ -334,7 +341,51 @@ def test_redacting_formatter_masks_secrets_in_foreign_log_lines() -> None:
 
 
 def test_settings_repr_hides_secrets() -> None:
-    assert_clean(repr(make_settings(MCP_API_KEY="a" * 40)))
+    assert_clean(repr(make_settings(MCP_API_KEY="a" * 40, ALERT_BOT_TOKEN=BOT_TOKEN, ALERT_CHAT_ID="42")))
+
+
+def test_redacting_formatter_masks_bot_token_in_bot_api_url() -> None:
+    settings = make_settings(ALERT_BOT_TOKEN=BOT_TOKEN, ALERT_CHAT_ID="42")
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    record = logging.LogRecord("urllib3", logging.ERROR, __file__, 1, "POST %s failed", (url,), None)
+    formatted = RedactingFormatter("%(message)s", settings.secrets()).format(record)
+    assert formatted == "POST https://api.telegram.org/bot***/sendMessage failed"
+
+
+def test_invalid_bot_token_is_not_echoed_in_config_error() -> None:
+    token = "123456:" + "A" * 20
+    with pytest.raises(ConfigError) as error:
+        load_settings(make_env(ALERT_BOT_TOKEN=token, ALERT_CHAT_ID="42"))
+    assert token not in str(error.value)
+    with pytest.raises(ConfigError) as error:
+        load_settings(make_env(ALERT_BOT_TOKEN=BOT_TOKEN))
+    assert BOT_TOKEN not in str(error.value)
+
+
+def _http_error(request: urllib.request.Request) -> Exception:
+    return urllib.error.HTTPError(request.full_url, 403, f"Forbidden {request.full_url}", None, None)
+
+
+def _url_error(request: urllib.request.Request) -> Exception:
+    return urllib.error.URLError(f"cannot reach {request.full_url}")
+
+
+@pytest.mark.parametrize(("make_error", "name"), [(_http_error, "HTTPError"), (_url_error, "URLError")])
+async def test_failed_alert_does_not_log_bot_token_from_url_in_exception(
+    debug_logging: None,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    make_error: Callable[[urllib.request.Request], Exception],
+    name: str,
+) -> None:
+    def urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
+        raise make_error(request)
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    await Alerter(BOT_TOKEN, 42).session_invalid("AuthKeyUnregisteredError")
+    assert f"alert failed: {name}" in caplog.text
+    assert_clean(caplog.text)
+    assert "api.telegram.org" not in caplog.text
 
 
 def test_traceback_with_secrets_is_redacted_in_log_output(restore_logging: None) -> None:

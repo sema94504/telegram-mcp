@@ -1,5 +1,5 @@
 import pytest
-from conftest import HOST, FakeTelegramClient, make_env, make_settings
+from conftest import BOT_TOKEN, HOST, FakeTelegramClient, make_env, make_settings
 
 from tg_mcp.app import build_app
 from tg_mcp.auth import AuthMode
@@ -24,6 +24,8 @@ def test_defaults() -> None:
     assert settings.api_key is None
     assert settings.media_max_bytes == 20 * 1024 * 1024
     assert settings.media_image_max_bytes == 100_000
+    assert settings.alert_bot_token is None
+    assert settings.alert_chat_id is None
 
 
 @pytest.mark.parametrize("name", ["TG_API_ID", "TG_API_HASH", "TG_SESSION", "MCP_SECRET_PATH"])
@@ -55,11 +57,27 @@ def test_required_variables(name: str) -> None:
         ({"MEDIA_MAX_BYTES": "abc"}, "MEDIA_MAX_BYTES"),
         ({"MEDIA_MAX_BYTES": str(200 * 1024 * 1024 + 1)}, "MEDIA_MAX_BYTES"),
         ({"MEDIA_IMAGE_MAX_BYTES": "0"}, "MEDIA_IMAGE_MAX_BYTES"),
+        ({"ALERT_BOT_TOKEN": BOT_TOKEN}, "ALERT_BOT_TOKEN и ALERT_CHAT_ID задаются вместе"),
+        ({"ALERT_CHAT_ID": "42"}, "ALERT_BOT_TOKEN и ALERT_CHAT_ID задаются вместе"),
+        ({"ALERT_BOT_TOKEN": "abc", "ALERT_CHAT_ID": "42"}, "ALERT_BOT_TOKEN: ожидается токен бота от @BotFather"),
+        ({"ALERT_BOT_TOKEN": "123456:" + "A" * 29, "ALERT_CHAT_ID": "42"}, "@BotFather"),
+        ({"ALERT_BOT_TOKEN": "bot123456:" + "A" * 35, "ALERT_CHAT_ID": "42"}, "@BotFather"),
+        ({"ALERT_BOT_TOKEN": "123456:" + "A" * 34 + "/", "ALERT_CHAT_ID": "42"}, "@BotFather"),
+        ({"ALERT_BOT_TOKEN": BOT_TOKEN, "ALERT_CHAT_ID": "me"}, "ALERT_CHAT_ID должно быть целым"),
+        ({"ALERT_BOT_TOKEN": BOT_TOKEN, "ALERT_CHAT_ID": "4.2"}, "ALERT_CHAT_ID должно быть целым"),
     ],
 )
 def test_invalid_values(overrides: dict, message: str) -> None:
     with pytest.raises(ConfigError, match=message):
         load_settings(make_env(**overrides))
+
+
+def test_alert_bot_settings() -> None:
+    settings = make_settings(ALERT_BOT_TOKEN=f" {BOT_TOKEN} ", ALERT_CHAT_ID=" -1001234567890 ")
+    assert settings.alert_bot_token == BOT_TOKEN
+    assert settings.alert_chat_id == -1001234567890
+    assert BOT_TOKEN in settings.secrets()
+    assert make_settings(ALERT_BOT_TOKEN=" ", ALERT_CHAT_ID="").alert_bot_token is None
 
 
 def test_allowed_chats_parsing() -> None:

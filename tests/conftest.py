@@ -25,6 +25,7 @@ from tg_mcp.telegram import TelegramGateway
 SECRET = "s3cret-path-0123456789-abcdefghijklmnop"
 SESSION = "1FakeStringSessionValue-ShouldNeverBeLogged-0123456789"
 API_HASH = "0123456789abcdef0123456789abcdef"
+BOT_TOKEN = "123456:" + "A" * 35
 HOST = "tg.example.com"
 BASE = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
