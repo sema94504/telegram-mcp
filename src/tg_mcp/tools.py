@@ -1,7 +1,5 @@
-import logging
-import time
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -35,16 +33,19 @@ from tg_mcp.telegram import (
     GLOBAL_SCAN_LIMIT,
     THREAD_SEARCH_LIMIT,
     ChatNotFound,
-    GatewayError,
-    RateLimited,
-    RequestTimeout,
     TelegramGateway,
-    TelegramUnavailable,
     ThreadRef,
-    describe_rpc_error,
 )
-
-logger = logging.getLogger("tg_mcp.tools")
+from tg_mcp.tool_runtime import (
+    CHAT_ID_HELP,
+    INTERRUPTIONS,
+    Payload,
+    chat_error,
+    check_message_id,
+    interruption,
+    invoke,
+    parse_since,
+)
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 
@@ -54,15 +55,10 @@ INSTRUCTIONS = (
     "Инструменты не помечают сообщения прочитанными."
 )
 
-CHAT_ID_HELP = "id чата из list_dialogs: пользователь > 0, группа < 0, канал или супергруппа -100..."
 AROUND_HELP = "Вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since"
 SENDER_HELP = 'Только сообщения отправителя: "me" - свои, или id пользователя (sender.id)'
 MEDIA_HELP = "Только сообщения с вложением этого типа: round - видеосообщения (кружки), url - со ссылками"
-MAX_MESSAGE_ID = 2**31 - 1
 MAX_USER_ID = 2**63 - 1
-UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-FIRST_DATE = UNIX_EPOCH + timedelta(seconds=-(2**31))
-LAST_DATE = UNIX_EPOCH + timedelta(seconds=2**31 - 1)
 SENDER_ERROR = f'from_user: ожидается "me" или id пользователя (целое число от 1 до {MAX_USER_ID})'
 SCAN_NOTE = (
     f"просмотрено {GLOBAL_SCAN_LIMIT} сообщений с фильтром отправителя на стороне сервера tg-mcp; "
@@ -76,29 +72,10 @@ THREAD_SCAN_NOTE = (
 MAX_TOPICS = 100
 EPOCH = datetime.min.replace(tzinfo=UTC)
 
-Payload = tuple[dict[str, Any], int]
 ChatFetch = Callable[[Any], Awaitable[tuple[list[Any], bool]]]
 DialogFields = Callable[[Any], dict[str, Any]]
 
-INTERRUPTIONS = (RateLimited, RequestTimeout, TelegramUnavailable, TimeoutError)
-
 MediaType = Literal["photo", "video", "photo_video", "document", "voice", "round", "music", "gif", "url"]
-
-
-def parse_since(value: str | None, name: str = "since") -> datetime | None:
-    if value is None or not value.strip():
-        return None
-    try:
-        parsed = datetime.fromisoformat(value.strip())
-    except ValueError:
-        raise ToolError(f"{name}: ожидается дата ISO 8601, например 2026-12-01 или 2026-12-01T10:00:00+03:00") from None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    if not FIRST_DATE <= parsed <= LAST_DATE:
-        raise ToolError(
-            f"{name}: Telegram принимает даты с {FIRST_DATE:%Y-%m-%dT%H:%M:%S} по {LAST_DATE:%Y-%m-%dT%H:%M:%S} UTC"
-        )
-    return parsed
 
 
 def parse_sender(value: int | str | None) -> int | Literal["me"] | None:
@@ -116,11 +93,6 @@ def parse_sender(value: int | str | None) -> int | Literal["me"] | None:
     return value
 
 
-def check_message_id(name: str, value: int | None, *, low: int = 1, what: str = "id сообщения") -> None:
-    if value is not None and not low <= value <= MAX_MESSAGE_ID:
-        raise ToolError(f"{name} должен быть положительным {what}, не больше {MAX_MESSAGE_ID}")
-
-
 def _thread_fields(thread: ThreadRef) -> dict[str, Any]:
     if thread.channel is not None:
         return {"channel": chat_ref(thread.channel), "post_id": thread.post_id}
@@ -131,70 +103,13 @@ def _outward(count: int, pivot: int) -> list[int]:
     return sorted(range(count), key=lambda i: (i - pivot, 0) if i >= pivot else (pivot - 1 - i, 1))
 
 
-def _fields(fields: dict[str, Any]) -> str:
-    return " ".join(f"{k}={v}" for k, v in fields.items() if v is not None)
-
-
-def _interruption(tool: str, exc: BaseException, timeout: float) -> dict[str, Any]:
-    logger.warning("tool=%s interrupted=%s: returning partial result", tool, type(exc).__name__)
-    if isinstance(exc, TimeoutError):
-        return {"interrupted": f"не хватило времени на вызов (TOOL_TIMEOUT={timeout:g} с)"}
-    info: dict[str, Any] = {"interrupted": str(exc)}
-    if isinstance(exc, RateLimited) and exc.seconds is not None:
-        info["retry_after"] = exc.seconds
-    return info
-
-
-def _chat_error(tool: str, chat_id: int, exc: errors.RPCError) -> str:
-    code = describe_rpc_error(exc)
-    logger.warning("tool=%s chat_id=%s error=rpc:%s: skipping chat", tool, chat_id, code)
-    return code
-
-
-async def _invoke(
-    name: str,
-    fields: dict[str, Any],
-    impl: Callable[[], Awaitable[Payload]],
-    gateway: TelegramGateway,
-    timeout: float,
-) -> str:
-    started = time.perf_counter()
-
-    def elapsed() -> int:
-        return int((time.perf_counter() - started) * 1000)
-
-    try:
-        async with gateway.tool_call(timeout):
-            payload, count = await impl()
-    except ToolError:
-        logger.warning("tool=%s %s error=invalid_argument duration_ms=%d", name, _fields(fields), elapsed())
-        raise
-    except TimeoutError:
-        logger.warning("tool=%s %s error=timeout duration_ms=%d", name, _fields(fields), elapsed())
-        raise ToolError(
-            f"Вызов не уложился в TOOL_TIMEOUT={timeout:g} с: Telegram отвечает медленно, повторите позже"
-        ) from None
-    except GatewayError as exc:
-        logger.warning("tool=%s %s error=%s duration_ms=%d", name, _fields(fields), type(exc).__name__, elapsed())
-        raise ToolError(str(exc)) from None
-    except errors.RPCError as exc:
-        code = describe_rpc_error(exc)
-        logger.warning("tool=%s %s error=rpc:%s duration_ms=%d", name, _fields(fields), code, elapsed())
-        raise ToolError(f"Telegram вернул ошибку {code}") from None
-    except Exception as exc:
-        logger.error("tool=%s %s error=%s duration_ms=%d", name, _fields(fields), type(exc).__name__, elapsed())
-        raise ToolError("Внутренняя ошибка сервера при обращении к Telegram") from None
-    logger.info("tool=%s %s results=%d duration_ms=%d", name, _fields(fields), count, elapsed())
-    return to_json(payload)
-
-
 def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings) -> None:
     max_text = settings.max_text_chars
     max_response = settings.max_response_chars
     timeout = settings.tool_timeout
 
     async def run(name: str, fields: dict[str, Any], impl: Callable[[], Awaitable[Payload]]) -> str:
-        return await _invoke(name, fields, impl, gateway, timeout)
+        return await invoke(name, fields, impl, gateway, timeout)
 
     async def walk_chats(
         tool: str,
@@ -218,11 +133,11 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 async with gateway.soft_deadline():
                     messages, more = await fetch(dialog)
             except INTERRUPTIONS as exc:
-                notice = _interruption(tool, exc, timeout)
+                notice = interruption(tool, exc, timeout)
                 stop = index
                 break
             except errors.RPCError as exc:
-                failed.append({**refs[index], "error": _chat_error(tool, dialog.id, exc)})
+                failed.append({**refs[index], "error": chat_error(tool, dialog.id, exc)})
                 continue
             block: dict[str, Any] = {"chat": chat_ref(dialog.entity), **head(dialog), "messages": []}
             if more:
@@ -439,11 +354,11 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                     except ChatNotFound:
                         missing.append(allowed_id)
                     except INTERRUPTIONS as exc:
-                        payload.update(_interruption("search_messages", exc, timeout))
+                        payload.update(interruption("search_messages", exc, timeout))
                         not_searched.extend(pending[index:])
                         break
                     except errors.RPCError as exc:
-                        failed.append({"id": allowed_id, "error": _chat_error("search_messages", allowed_id, exc)})
+                        failed.append({"id": allowed_id, "error": chat_error("search_messages", allowed_id, exc)})
                         not_searched.append(allowed_id)
                 messages.sort(key=lambda m: m.date or EPOCH, reverse=True)
                 messages = messages[:effective]
