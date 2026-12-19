@@ -28,24 +28,35 @@ API_HASH = "0123456789abcdef0123456789abcdef"
 HOST = "tg.example.com"
 BASE = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 
-FORBIDDEN_METHODS = frozenset(
+LOGIN_METHODS = frozenset({"start", "sign_in", "sign_up", "send_code_request", "log_out"})
+READ_MARK_CALLS = frozenset(
     {
-        "start",
-        "sign_in",
-        "sign_up",
-        "send_code_request",
-        "log_out",
         "send_read_acknowledge",
         "mark_read",
+        "ReadHistoryRequest",
+        "ReadMessageContentsRequest",
+        "ReadDiscussionRequest",
+        "ReadMentionsRequest",
+        "ReadReactionsRequest",
+    }
+)
+WRITE_CALLS = frozenset(
+    {
         "send_message",
         "send_file",
         "edit_message",
         "delete_messages",
         "forward_messages",
         "pin_message",
+        "SaveDraftRequest",
+        "SendMessageRequest",
+        "EditMessageRequest",
+        "DeleteMessagesRequest",
+        "ForwardMessagesRequest",
+        "SendReactionRequest",
     }
 )
-FORBIDDEN_REQUESTS = frozenset({"ReadHistoryRequest", "ReadMessageContentsRequest", "ReadDiscussionRequest"})
+ALLOWED_WRITES: dict[str, set[str]] = {"send_message": {"send_message"}}
 
 ME = types.User(id=1, first_name="Me", is_self=True, access_hash=100)
 ALICE = types.User(id=10, first_name="Alice", last_name="Smith", username="alice", access_hash=101)
@@ -360,7 +371,12 @@ class FakeTelegramClient:
         return [name for name, _ in self.calls]
 
     def forbidden_calls(self) -> list[str]:
-        return [n for n in self.call_names() if n in FORBIDDEN_METHODS or n in FORBIDDEN_REQUESTS or "unexpected" in n]
+        return [
+            n for n in self.call_names() if n in LOGIN_METHODS or n in READ_MARK_CALLS or n.startswith("unexpected:")
+        ]
+
+    def write_calls(self) -> list[str]:
+        return [n for n in self.call_names() if n in WRITE_CALLS]
 
     async def _enter(self, name: str, peer: int | None = None) -> None:
         if name in self.hang or (peer is not None and peer in self.hang_peers):
@@ -637,8 +653,44 @@ class FakeTelegramClient:
     async def send_read_acknowledge(self, *args: Any, **kwargs: Any) -> None:
         self._record("send_read_acknowledge")
 
-    async def send_message(self, *args: Any, **kwargs: Any) -> None:
-        self._record("send_message")
+    async def send_message(
+        self,
+        entity: Any,
+        message: str = "",
+        *,
+        reply_to: int | None = None,
+        formatting_entities: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        assert formatting_entities is not None
+        peer = utils.get_peer_id(entity)
+        self._record("send_message", peer=peer, reply_to=reply_to, text=message)
+        await self._enter("send_message", peer)
+        chat = self.chats[peer]
+        sent = make_message(
+            chat.entity,
+            max((m.id for m in chat.messages), default=0) + 1,
+            message,
+            sender=ME,
+            minutes=60,
+            out=True,
+            reply_to=self._reply_header(chat, reply_to),
+            entities=formatting_entities,
+        )
+        chat.messages.append(sent)
+        return sent
+
+    @staticmethod
+    def _reply_header(chat: FakeChat, reply_to: int | None) -> types.MessageReplyHeader | None:
+        if reply_to is None:
+            return None
+        target = next((m for m in chat.messages if m.id == reply_to), None)
+        if isinstance(getattr(target, "action", None), types.MessageActionTopicCreate):
+            return topic_header(reply_to)
+        header = getattr(target, "reply_to", None)
+        if header is not None and header.forum_topic:
+            return topic_header(header.reply_to_top_id or header.reply_to_msg_id, reply_to)
+        return types.MessageReplyHeader(reply_to_msg_id=reply_to)
 
 
 def make_env(**overrides: Any) -> dict[str, str]:

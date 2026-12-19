@@ -1,4 +1,5 @@
 import asyncio
+from typing import Any
 
 import pytest
 from conftest import (
@@ -53,10 +54,11 @@ async def test_list_dialogs_query_and_cursor_stay_within_allowed(limited: Harnes
         ("get_chat_info", {}),
         ("list_topics", {}),
         ("get_media", {"message_id": 1}),
+        ("send_message", {"text": "привет"}),
     ],
 )
 async def test_chat_tools_refuse_foreign_chat_without_touching_telegram(
-    limited: Harness, tool: str, extra_args: dict[str, int]
+    limited: Harness, tool: str, extra_args: dict[str, Any]
 ) -> None:
     with pytest.raises(ToolError, match="ALLOWED_CHATS"):
         await limited.call(tool, chat_id=NEWS_ID, **extra_args)
@@ -172,8 +174,11 @@ async def test_comments_require_discussion_group_in_allowlist() -> None:
         await only_channel.call("get_messages", chat_id=BLOG_ID, thread_id=801)
     with pytest.raises(ToolError, match=rf"{GROUP_ID}.*ALLOWED_CHATS"):
         await only_channel.call("search_messages", query="коммент", chat_id=BLOG_ID, thread_id=801)
+    with pytest.raises(ToolError, match=rf"{GROUP_ID}.*ALLOWED_CHATS"):
+        await only_channel.call("send_message", chat_id=BLOG_ID, thread_id=801, text="коммент")
     assert "iter_messages" not in client.call_names()
     assert "SearchRequest" not in client.call_names()
+    assert client.write_calls() == []
     both = make_harness(
         FakeTelegramClient([*default_chats(), *discussion_chats()]), ALLOWED_CHATS=f"{BLOG_ID},{GROUP_ID}"
     )

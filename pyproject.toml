@@ -1,7 +1,7 @@
 [project]
 name = "tg-mcp"
-version = "0.1.0"
-description = "Remote read-only MCP server for a personal Telegram account"
+version = "0.2.0"
+description = "Remote MCP server for a personal Telegram account"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [

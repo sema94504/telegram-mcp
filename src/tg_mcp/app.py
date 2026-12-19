@@ -53,7 +53,7 @@ class Application:
 
 
 def build_mcp(settings: Settings, gateway: TelegramGateway) -> MCPServer:
-    mcp = MCPServer(name="telegram-readonly", instructions=INSTRUCTIONS, version=__version__)
+    mcp = MCPServer(name="telegram", instructions=INSTRUCTIONS, version=__version__)
     register_tools(mcp, gateway, settings)
     return mcp
 

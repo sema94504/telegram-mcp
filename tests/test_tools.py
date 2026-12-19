@@ -487,18 +487,6 @@ async def test_reconnects_when_disconnected(harness: Harness) -> None:
     assert harness.client.call_names()[0] == "connect"
 
 
-async def test_tools_never_login_mark_read_or_write(harness: Harness) -> None:
-    await harness.call("list_dialogs", unread_only=True)
-    await harness.call("get_messages", chat_id=ALICE_ID)
-    await harness.call("search_messages", query="deploy")
-    await harness.call("search_messages", query="deploy", chat_id=DEV_ID)
-    await harness.call("get_unread")
-    for chat_id in (ALICE_ID, FAMILY_ID, DEV_ID, NEWS_ID):
-        await harness.call("get_chat_info", chat_id=chat_id)
-    assert harness.client.calls
-    assert harness.client.forbidden_calls() == []
-
-
 async def test_fake_records_forbidden_calls() -> None:
     client = FakeTelegramClient()
     await client.send_read_acknowledge(ALICE)

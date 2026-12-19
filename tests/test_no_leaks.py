@@ -26,6 +26,7 @@ from conftest import (
     rpc,
 )
 from mcp.server.mcpserver.exceptions import ToolError
+from telethon import errors
 from telethon.tl import types
 
 from tg_mcp.logging_setup import QUIET_LOGGERS, RedactingFormatter, setup_logging
@@ -37,6 +38,7 @@ FILE_TEXT = "секретное-содержимое-файла-5151"
 PDF_TEXT = "secret-file-content-5151"
 FILE_NAME = "секретное-имя-файла-6161"
 TRANSCRIPT = "секретная-расшифровка-6262"
+SENT_TEXT = "секретный-отправляемый-текст-8181"
 
 
 def leaky_client() -> FakeTelegramClient:
@@ -80,6 +82,7 @@ def assert_clean(text: str) -> None:
         PDF_TEXT,
         FILE_NAME,
         TRANSCRIPT,
+        SENT_TEXT,
         SESSION,
         SECRET,
         API_HASH,
@@ -169,6 +172,23 @@ async def test_transcriptions_are_not_logged(debug_logging: None, caplog: pytest
 
     assert f"text_len={len(TRANSCRIPT)}" in caplog.text
     assert "status=pending" in caplog.text
+    assert_clean(caplog.text)
+
+
+async def test_sent_text_is_not_logged(debug_logging: None, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    harness = make_harness(FakeTelegramClient([FakeChat(DEV, [make_message(DEV, 1, "привет", minutes=1)])]))
+    await harness.call("send_message", chat_id=DEV_ID, text=f"**{SENT_TEXT}**")
+    with pytest.raises(ToolError):
+        await harness.call("send_message", chat_id=DEV_ID, text=SENT_TEXT * 200)
+    harness.client.op_errors["send_message"] = errors.ChatWriteForbiddenError(request=None)
+    with pytest.raises(ToolError):
+        await harness.call("send_message", chat_id=DEV_ID, text=SENT_TEXT, format="plain")
+
+    assert "tool=send_message" in caplog.text
+    assert f"text_len={len(SENT_TEXT) + 4}" in caplog.text
+    assert "sent_id=2" in caplog.text
+    assert "error=rpc:ChatWriteForbiddenError" in caplog.text
     assert_clean(caplog.text)
 
 

@@ -162,6 +162,14 @@ def message_link(message: Any, chat: Any) -> str | None:
     return f"{link}/{message.id}"
 
 
+def write_result(message: Any, chat: Any) -> dict[str, Any]:
+    result: dict[str, Any] = {"id": message.id, "date": iso(message.date)}
+    link = message_link(message, chat)
+    if link is not None:
+        result["link"] = link
+    return result
+
+
 def _forwarded_from(message: Any) -> dict[str, Any] | None:
     header = getattr(message, "fwd_from", None)
     if header is None:

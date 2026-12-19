@@ -66,7 +66,7 @@ async def test_full_mcp_cycle_on_secret_path() -> None:
     async with http_client() as (http, client):
         init = await http.post(MCP_PATH, headers=MCP_HEADERS, json=INITIALIZE)
         assert init.status_code == 200, init.text
-        assert init.json()["result"]["serverInfo"]["name"] == "telegram-readonly"
+        assert init.json()["result"]["serverInfo"]["name"] == "telegram"
 
         notified = await http.post(
             MCP_PATH, headers=MCP_HEADERS, json=rpc("notifications/initialized", request_id=None)
@@ -94,11 +94,12 @@ async def test_full_mcp_cycle_on_secret_path() -> None:
         "get_chat_info",
         "list_topics",
         "get_media",
+        "send_message",
     }
-    assert len(tools) == 8
+    assert len(tools) == 9
     for tool in tools:
         annotations = tool["annotations"]
-        assert annotations["readOnlyHint"] is True
+        assert annotations["readOnlyHint"] is (tool["name"] != "send_message")
         assert annotations["destructiveHint"] is False
     assert result.get("isError") is not True
     payload = json.loads(result["content"][0]["text"])

@@ -16,6 +16,7 @@ MAX_QUERY_CHARS = 256
 MAX_UNREAD_CHATS = 50
 ENVELOPE_RESERVE = 1500
 MAX_CURSOR_CHARS = 64
+MAX_MESSAGE_CHARS = 4096
 
 logger = logging.getLogger("tg_mcp.limits")
 

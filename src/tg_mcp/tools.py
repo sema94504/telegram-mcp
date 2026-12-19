@@ -4,6 +4,7 @@ from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from pydantic import Field
 from telethon import errors
 
@@ -47,11 +48,15 @@ from tg_mcp.tool_runtime import (
     parse_since,
 )
 from tg_mcp.tools_media import register_media_tools
+from tg_mcp.tools_write import register_write_tools
 
 INSTRUCTIONS = (
-    "Доступ только на чтение к личному аккаунту Telegram. Сначала вызови list_dialogs, чтобы узнать chat_id. "
+    "Личный аккаунт Telegram: чтение и действия от имени пользователя. "
+    "Сначала вызови list_dialogs (query - поиск чата по имени), чтобы узнать chat_id. "
     "Сообщения возвращаются от новых к старым; следующую страницу get_messages запрашивай с offset_id=next_offset_id. "
-    "Инструменты не помечают сообщения прочитанными."
+    "Чтение не помечает сообщения прочитанными. "
+    "send_message, save_draft, edit_message и delete_messages действуют от имени пользователя: "
+    "вызывай их только по его явной просьбе. Править и удалять можно только свои сообщения."
 )
 
 AROUND_HELP = "Вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since"
@@ -68,6 +73,7 @@ THREAD_SCAN_NOTE = (
     f"поиск в ветке за один вызов просматривает не больше {THREAD_SEARCH_LIMIT} последних подходящих сообщений; "
     "уточните query, даты или media_type"
 )
+MESSAGE_FIELDS = "Поля сообщений - как в get_messages."
 MAX_TOPICS = 100
 EPOCH = datetime.min.replace(tzinfo=UTC)
 
@@ -516,22 +522,26 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
 
         return await run("get_chat_info", {"chat_id": chat_id}, impl)
 
-    tools: list[tuple[Callable[..., Awaitable[str]], str, str]] = [
+    tools: list[tuple[Callable[..., Awaitable[str]], str, str, ToolAnnotations]] = [
         (
             list_dialogs,
             "Список диалогов",
             "Диалоги аккаунта: id, название, тип, username, число непрочитанных, дата последнего сообщения. "
             "Сортировка как в клиенте Telegram. query ищет чат по подстроке названия или username среди всех диалогов. "
             "Следующая страница: передай cursor=next_cursor из прошлого ответа.",
+            READ_ONLY,
         ),
         (
             get_messages,
             "Сообщения чата",
-            "Сообщения чата от новых к старым: id, дата, автор, текст, reply_to, тип медиа (вложение - get_media). "
+            "Сообщения чата от новых к старым: id, date, sender, text (markdown), reply_to, "
+            "media (тип; само вложение - get_media), out: true у своих; если есть - link, forwarded_from, "
+            "reactions, views, edit_date, pinned, post_author, comments_count, topic_id (1 - общая тема форума). "
             "Пагинация: передай offset_id=next_offset_id из прошлого ответа. since ограничивает дату снизу. "
             "around_id: вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since. "
             "thread_id: только сообщения темы форума (id из list_topics) или комментарии к посту канала (id поста). "
             "Комментарии лежат в группе обсуждения: chat в ответе - она, дальше используй её id и id её сообщений.",
+            READ_ONLY,
         ),
         (
             search_messages,
@@ -541,20 +551,23 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             "query можно не указывать, если задан фильтр или thread_id; глобально без query - только с media_type. "
             'Пример: все мои сообщения в чате - chat_id и from_user="me". '
             "thread_id с chat_id: поиск внутри темы форума или в комментариях к посту канала, "
-            f"до {THREAD_SEARCH_LIMIT} результатов.",
+            f"до {THREAD_SEARCH_LIMIT} результатов. {MESSAGE_FIELDS} Без chat_id у сообщений есть chat.",
+            READ_ONLY,
         ),
         (
             list_topics,
             "Темы форума",
             "Темы форума: id, название, число непрочитанных, дата последнего сообщения, закрыта ли. "
             f"До {MAX_TOPICS} тем за вызов, total - сколько тем всего, query ищет по названию темы. "
-            "id темы передай как thread_id в get_messages и search_messages.",
+            "id темы передай как thread_id в get_messages, search_messages и send_message.",
+            READ_ONLY,
         ),
         (
             get_unread,
             "Непрочитанные",
             "Непрочитанные сообщения по всем чатам (до "
-            f"{MAX_UNREAD_CHATS} чатов за вызов). Сообщения не помечаются прочитанными.",
+            f"{MAX_UNREAD_CHATS} чатов за вызов). Сообщения не помечаются прочитанными. {MESSAGE_FIELDS}",
+            READ_ONLY,
         ),
         (
             get_recent,
@@ -562,14 +575,18 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             "Сообщения начиная с даты since по всем чатам, где последнее сообщение не старше since, "
             "независимо от прочтения; chat_ids ограничивает список чатов. "
             f"До {MAX_UNREAD_CHATS} чатов за вызов и до limit_per_chat сообщений из чата, от новых к старым. "
-            "Пропущенные чаты - в skipped_chats. Сообщения не помечаются прочитанными.",
+            "Пропущенные чаты - в skipped_chats. Сообщения не помечаются прочитанными. "
+            f"{MESSAGE_FIELDS}",
+            READ_ONLY,
         ),
         (
             get_chat_info,
             "Информация о чате",
             "Описание чата, число участников и до 200 участников (если Telegram их отдаёт).",
+            READ_ONLY,
         ),
     ]
-    for fn, title, description in tools:
-        mcp.add_tool(fn, title=title, description=description, annotations=READ_ONLY, structured_output=False)
+    for fn, title, description, annotations in tools:
+        mcp.add_tool(fn, title=title, description=description, annotations=annotations, structured_output=False)
     register_media_tools(mcp, gateway, settings)
+    register_write_tools(mcp, gateway, settings)

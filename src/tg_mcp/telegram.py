@@ -109,6 +109,13 @@ class MessageNotFound(GatewayError):
         super().__init__(f"Сообщение {message_id} в чате {chat_id} не найдено")
 
 
+class SendUnconfirmed(GatewayError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Telegram не вернул отправленное сообщение: оно могло уйти, проверьте get_messages перед повтором"
+        )
+
+
 class DownloadFailed(GatewayError):
     def __init__(self, message_id: int) -> None:
         super().__init__(f"Telegram не отдал файл сообщения {message_id}: повторите вызов")
@@ -461,6 +468,15 @@ class TelegramGateway:
         if found is None:
             raise MessageNotFound(utils.get_peer_id(entity), message_id)
         return found
+
+    async def send(self, entity: Any, text: str, entities: list[Any], *, reply_to: int | None = None) -> Any:
+        sent = await self._run(
+            "send_message",
+            lambda: self._client.send_message(entity, text, formatting_entities=entities, reply_to=reply_to),
+        )
+        if sent is None:
+            raise SendUnconfirmed()
+        return sent
 
     async def download(self, message: Any, *, thumb: str | None = None) -> bytes:
         data = await self._run(
