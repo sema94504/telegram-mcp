@@ -137,6 +137,20 @@ def document(*attributes: Any, mime: str = "application/octet-stream", size: int
     return types.MessageMediaDocument(document=doc)
 
 
+def photo_media(*sizes: Any) -> types.MessageMediaPhoto:
+    if not sizes:
+        sizes = (
+            types.PhotoSize("m", 320, 240, 10_000),
+            types.PhotoSize("x", 800, 600, 60_000),
+            types.PhotoSizeProgressive("y", 1280, 960, [20_000, 80_000, 150_000]),
+            types.PhotoSizeProgressive("w", 2560, 1920, [100_000, 300_000, 600_000]),
+        )
+    photo = types.Photo(id=2, access_hash=2, file_reference=b"", date=BASE, sizes=list(sizes), dc_id=2)
+    return types.MessageMediaPhoto(photo=photo)
+
+
+JPEG = b"\xff\xd8\xff\xe0fake-jpeg"
+PNG = b"\x89PNG\r\n\x1a\nfake-png"
 PHOTO = types.MessageMediaPhoto(photo=types.PhotoEmpty(id=1))
 VOICE = document(types.DocumentAttributeAudio(duration=7, voice=True), mime="audio/ogg")
 PDF = document(types.DocumentAttributeFilename(file_name="report.pdf"), mime="application/pdf", size=2048)
@@ -174,6 +188,7 @@ class FakeChat:
     participants_error: Exception | None = None
     topics: list[Any] = field(default_factory=list)
     discussion: dict[int, tuple[int, list[int]]] = field(default_factory=dict)
+    files: dict[int, bytes] = field(default_factory=dict)
 
     @property
     def peer_id(self) -> int:
@@ -470,6 +485,23 @@ class FakeTelegramClient:
             raise ValueError(f"Could not find the input entity for {peer}")
         return self.chats[peer].entity
 
+    async def get_messages(self, entity: Any, *, ids: int | list[int]) -> Any:
+        peer = utils.get_peer_id(entity)
+        self._record("get_messages", peer=peer, ids=ids)
+        await self._enter("get_messages", peer)
+        by_id = {m.id: m for m in self.chats[peer].messages}
+        if isinstance(ids, list):
+            return [by_id.get(i) for i in ids]
+        return by_id.get(ids)
+
+    async def download_media(self, message: Any, file: Any = None, *, thumb: Any = None) -> bytes | None:
+        assert file is bytes
+        assert thumb is None or isinstance(thumb, str)
+        peer = utils.get_peer_id(message.peer_id)
+        self._record("download_media", peer=peer, msg_id=message.id, thumb=thumb)
+        await self._enter("download_media", peer)
+        return self.chats[peer].files.get(message.id)
+
     async def get_participants(self, entity: Any, limit: int | None = None) -> Any:
         peer = utils.get_peer_id(entity)
         self._record("get_participants", peer=peer, limit=limit)
@@ -615,6 +647,11 @@ class Harness:
         result = await self.mcp.call_tool(tool, arguments)
         assert not result.is_error
         return json.loads(result.content[0].text)
+
+    async def content(self, tool: str, **arguments: Any) -> list[Any]:
+        result = await self.mcp.call_tool(tool, arguments)
+        assert not result.is_error
+        return result.content
 
     async def raw(self, tool: str, **arguments: Any) -> str:
         result = await self.mcp.call_tool(tool, arguments)

@@ -22,6 +22,8 @@ def test_defaults() -> None:
     assert "localhost:*" in settings.allowed_hosts
     assert f"https://{HOST}" in settings.allowed_origins
     assert settings.api_key is None
+    assert settings.media_max_bytes == 20 * 1024 * 1024
+    assert settings.media_image_max_bytes == 100_000
 
 
 @pytest.mark.parametrize("name", ["TG_API_ID", "TG_API_HASH", "TG_SESSION", "MCP_SECRET_PATH"])
@@ -49,6 +51,10 @@ def test_required_variables(name: str) -> None:
         ({"MAX_TEXT_CHARS": "50000"}, "MAX_TEXT_CHARS"),
         ({"FLOOD_WAIT_MAX": "1000"}, "FLOOD_WAIT_MAX"),
         ({"PORT": "0"}, "PORT"),
+        ({"MEDIA_MAX_BYTES": "0"}, "MEDIA_MAX_BYTES"),
+        ({"MEDIA_MAX_BYTES": "abc"}, "MEDIA_MAX_BYTES"),
+        ({"MEDIA_MAX_BYTES": str(200 * 1024 * 1024 + 1)}, "MEDIA_MAX_BYTES"),
+        ({"MEDIA_IMAGE_MAX_BYTES": "0"}, "MEDIA_IMAGE_MAX_BYTES"),
     ],
 )
 def test_invalid_values(overrides: dict, message: str) -> None:

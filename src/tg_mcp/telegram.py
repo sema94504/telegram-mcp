@@ -26,6 +26,7 @@ logger = logging.getLogger("tg_mcp.telegram")
 STARTUP_TIMEOUT = 45.0
 RECONNECT_TIMEOUT = 20.0
 REQUEST_TIMEOUT = 30.0
+DOWNLOAD_TIMEOUT = 120.0
 DIALOG_SCAN_TIMEOUT_FACTOR = 3
 SOFT_DEADLINE_MARGIN = 5.0
 DIALOG_REFRESH_INTERVAL = 60.0
@@ -99,6 +100,16 @@ class NoDiscussion(GatewayError):
 class DiscussionNotAllowed(GatewayError):
     def __init__(self, group_id: int) -> None:
         super().__init__(f"Комментарии лежат в группе обсуждения {group_id}: добавьте её в ALLOWED_CHATS")
+
+
+class MessageNotFound(GatewayError):
+    def __init__(self, chat_id: int, message_id: int) -> None:
+        super().__init__(f"Сообщение {message_id} в чате {chat_id} не найдено")
+
+
+class DownloadFailed(GatewayError):
+    def __init__(self, message_id: int) -> None:
+        super().__init__(f"Telegram не отдал файл сообщения {message_id}: повторите вызов")
 
 
 class StartupError(RuntimeError):
@@ -298,9 +309,12 @@ class TelegramGateway:
             logger.warning("telegram op=%s: connection lost (%s)", op, type(exc).__name__)
             raise TelegramUnavailable() from None
 
-    async def _run(self, op: str, factory: Callable[[], Awaitable[T]], *, scan: bool = False) -> T:
+    async def _run(
+        self, op: str, factory: Callable[[], Awaitable[T]], *, scan: bool = False, timeout: float | None = None
+    ) -> T:
         budget = _call_budget.get() or CallBudget(float(self._flood_wait_max))
-        timeout = self._request_timeout * (DIALOG_SCAN_TIMEOUT_FACTOR if scan else 1)
+        if timeout is None:
+            timeout = self._request_timeout * (DIALOG_SCAN_TIMEOUT_FACTOR if scan else 1)
         retried = False
         while True:
             async with self._semaphore:
@@ -420,6 +434,22 @@ class TelegramGateway:
         if around_id is not None:
             return await self._run("iter_messages", lambda: collect_around(around_id))
         return await self._run("iter_messages", collect)
+
+    async def message(self, entity: Any, message_id: int) -> Any:
+        found = await self._run("get_messages", lambda: self._client.get_messages(entity, ids=message_id))
+        if found is None:
+            raise MessageNotFound(utils.get_peer_id(entity), message_id)
+        return found
+
+    async def download(self, message: Any, *, thumb: str | None = None) -> bytes:
+        data = await self._run(
+            "download_media",
+            lambda: self._client.download_media(message, file=bytes, thumb=thumb),
+            timeout=DOWNLOAD_TIMEOUT,
+        )
+        if not data:
+            raise DownloadFailed(message.id)
+        return data
 
     async def self_id(self) -> int:
         if self._self_id is None:

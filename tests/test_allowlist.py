@@ -46,10 +46,20 @@ async def test_list_dialogs_query_and_cursor_stay_within_allowed(limited: Harnes
     assert len(limited.client.calls) == calls
 
 
-@pytest.mark.parametrize("tool", ["get_messages", "get_chat_info", "list_topics"])
-async def test_chat_tools_refuse_foreign_chat_without_touching_telegram(limited: Harness, tool: str) -> None:
+@pytest.mark.parametrize(
+    ("tool", "extra_args"),
+    [
+        ("get_messages", {}),
+        ("get_chat_info", {}),
+        ("list_topics", {}),
+        ("get_media", {"message_id": 1}),
+    ],
+)
+async def test_chat_tools_refuse_foreign_chat_without_touching_telegram(
+    limited: Harness, tool: str, extra_args: dict[str, int]
+) -> None:
     with pytest.raises(ToolError, match="ALLOWED_CHATS"):
-        await limited.call(tool, chat_id=NEWS_ID)
+        await limited.call(tool, chat_id=NEWS_ID, **extra_args)
     assert limited.client.calls == []
 
 

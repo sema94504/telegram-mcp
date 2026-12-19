@@ -1,0 +1,104 @@
+from typing import Annotated, Any
+
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import Field
+from telethon.tl import types
+
+from tg_mcp.config import Settings
+from tg_mcp.limits import to_json
+from tg_mcp.media import pick_photo_size, smallest_photo_bytes
+from tg_mcp.serializers import chat_ref, media_info
+from tg_mcp.telegram import TelegramGateway
+from tg_mcp.tool_runtime import CHAT_ID_HELP, READ_ONLY, check_message_id, execute
+
+IMAGE_FORMATS = {"image/jpeg": "jpeg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+MESSAGE_ID_HELP = "id сообщения с вложением из get_messages или search_messages"
+UNSUPPORTED = "Тип медиа {kind} не поддерживается: доступны фото, голосовые, кружки, PDF и текстовые файлы"
+
+Fetched = tuple[bytes, str, dict[str, Any]]
+
+
+def _image_size(document: types.Document) -> dict[str, Any]:
+    for attr in document.attributes or []:
+        if isinstance(attr, types.DocumentAttributeImageSize):
+            return {"width": attr.w, "height": attr.h}
+    return {"width": None, "height": None}
+
+
+def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings) -> None:
+    timeout = settings.tool_timeout
+    file_limit = settings.media_max_bytes
+    image_limit = min(settings.media_image_max_bytes, settings.media_max_bytes)
+    limit_name = "MEDIA_MAX_BYTES" if file_limit < settings.media_image_max_bytes else "MEDIA_IMAGE_MAX_BYTES"
+
+    async def download_file(message: Any, document: types.Document) -> bytes:
+        if document.size > file_limit:
+            raise ToolError(f"Файл {document.size} байт больше MEDIA_MAX_BYTES={file_limit}")
+        return await gateway.download(message)
+
+    async def photo(message: Any) -> Fetched:
+        sizes = list(getattr(message.media.photo, "sizes", None) or [])
+        size = pick_photo_size(sizes, image_limit)
+        if size is None:
+            smallest = smallest_photo_bytes(sizes)
+            if smallest is None:
+                raise ToolError("У фото нет размеров, пригодных для скачивания")
+            raise ToolError(f"Фото: наименьший вариант {smallest} байт больше {limit_name}={image_limit}")
+        data = await gateway.download(message, thumb=size.type)
+        return data, "jpeg", {"width": size.w, "height": size.h}
+
+    async def image_document(message: Any, document: types.Document) -> Fetched:
+        if document.size <= image_limit:
+            data = await download_file(message, document)
+            details = {"mime_type": document.mime_type, **_image_size(document), "preview": False}
+            return data, IMAGE_FORMATS[document.mime_type], details
+        previews = [t for t in document.thumbs or [] if isinstance(t, types.PhotoSize)]
+        size = pick_photo_size(previews, image_limit)
+        if size is None:
+            raise ToolError(
+                f"Картинка {document.size} байт больше {limit_name}={image_limit}, подходящего превью у Telegram нет"
+            )
+        data = await gateway.download(message, thumb=size.type)
+        return data, "jpeg", {"mime_type": document.mime_type, "width": size.w, "height": size.h, "preview": True}
+
+    async def get_media(
+        chat_id: Annotated[int, Field(description=CHAT_ID_HELP)],
+        message_id: Annotated[int, Field(description=MESSAGE_ID_HELP)],
+    ) -> list[Any]:
+        fields: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id}
+
+        async def impl() -> tuple[list[Any], int]:
+            check_message_id("message_id", message_id)
+            entity = await gateway.resolve(chat_id)
+            message = await gateway.message(entity, message_id)
+            info = media_info(message.media)
+            if info is None:
+                raise ToolError("В сообщении нет медиа")
+            kind = fields["kind"] = info["type"]
+            document = getattr(message.media, "document", None)
+            if kind == "photo":
+                data, image_format, details = await photo(message)
+            elif isinstance(document, types.Document) and kind != "sticker" and document.mime_type in IMAGE_FORMATS:
+                data, image_format, details = await image_document(message, document)
+            else:
+                raise ToolError(UNSUPPORTED.format(kind=kind))
+            fields["bytes"] = len(data)
+            meta = {"chat": chat_ref(entity), "message_id": message_id, "type": kind, **details, "bytes": len(data)}
+            return [to_json(meta), Image(data=data, format=image_format)], 1
+
+        return await execute("get_media", fields, impl, gateway, timeout)
+
+    mcp.add_tool(
+        get_media,
+        title="Медиа сообщения",
+        description=(
+            "Вложение сообщения по chat_id и message_id (id из get_messages или search_messages), "
+            "одно изображение за вызов. Фото - наибольший вариант, который хранит Telegram, "
+            f"не больше {image_limit} байт. Картинка, отправленная файлом (jpeg, png, gif, webp), - оригинал, "
+            "если он не больше этого предела, иначе превью Telegram (preview: true). "
+            "Остальные типы медиа пока не поддерживаются."
+        ),
+        annotations=READ_ONLY,
+        structured_output=False,
+    )

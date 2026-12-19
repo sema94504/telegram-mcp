@@ -11,6 +11,9 @@ MIN_SECRET_LENGTH = 32
 SECRET_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 LOCAL_HOSTS = ("127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*", "[::1]", "[::1]:*")
+MEDIA_MAX_BYTES = 20 * 1024 * 1024
+MEDIA_MAX_BYTES_CAP = 200 * 1024 * 1024
+MEDIA_IMAGE_MAX_BYTES = 100_000
 
 
 class ConfigError(ValueError):
@@ -33,6 +36,8 @@ class Settings:
     max_response_chars: int = 100_000
     flood_wait_max: int = 30
     tool_timeout: float = 200
+    media_max_bytes: int = MEDIA_MAX_BYTES
+    media_image_max_bytes: int = MEDIA_IMAGE_MAX_BYTES
     auth_mode: AuthMode = AuthMode.SECRET_PATH
     host: str = "0.0.0.0"
     port: int = 8000
@@ -140,6 +145,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         max_response_chars=max_response_chars,
         flood_wait_max=_int(env, "FLOOD_WAIT_MAX", 30, 0, 200),
         tool_timeout=_int(env, "TOOL_TIMEOUT", 200, 1, 3600),
+        media_max_bytes=_int(env, "MEDIA_MAX_BYTES", MEDIA_MAX_BYTES, 1, MEDIA_MAX_BYTES_CAP),
+        media_image_max_bytes=_int(env, "MEDIA_IMAGE_MAX_BYTES", MEDIA_IMAGE_MAX_BYTES, 1),
         auth_mode=auth_mode,
         port=_int(env, "PORT", 8000, 1, 65535),
     )

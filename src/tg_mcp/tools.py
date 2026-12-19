@@ -4,7 +4,6 @@ from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import ToolAnnotations
 from pydantic import Field
 from telethon import errors
 
@@ -39,6 +38,7 @@ from tg_mcp.telegram import (
 from tg_mcp.tool_runtime import (
     CHAT_ID_HELP,
     INTERRUPTIONS,
+    READ_ONLY,
     Payload,
     chat_error,
     check_message_id,
@@ -46,8 +46,7 @@ from tg_mcp.tool_runtime import (
     invoke,
     parse_since,
 )
-
-READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
+from tg_mcp.tools_media import register_media_tools
 
 INSTRUCTIONS = (
     "Доступ только на чтение к личному аккаунту Telegram. Сначала вызови list_dialogs, чтобы узнать chat_id. "
@@ -528,7 +527,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
         (
             get_messages,
             "Сообщения чата",
-            "Сообщения чата от новых к старым: id, дата, автор, текст, reply_to, тип медиа (файлы не скачиваются). "
+            "Сообщения чата от новых к старым: id, дата, автор, текст, reply_to, тип медиа (вложение - get_media). "
             "Пагинация: передай offset_id=next_offset_id из прошлого ответа. since ограничивает дату снизу. "
             "around_id: вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since. "
             "thread_id: только сообщения темы форума (id из list_topics) или комментарии к посту канала (id поста). "
@@ -573,3 +572,4 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
     ]
     for fn, title, description in tools:
         mcp.add_tool(fn, title=title, description=description, annotations=READ_ONLY, structured_output=False)
+    register_media_tools(mcp, gateway, settings)

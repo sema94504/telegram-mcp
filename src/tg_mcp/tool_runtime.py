@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from telethon import errors
 
 from tg_mcp.limits import to_json
@@ -18,6 +19,8 @@ from tg_mcp.telegram import (
 )
 
 logger = logging.getLogger("tg_mcp.tools")
+
+READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=True)
 
 CHAT_ID_HELP = "id чата из list_dialogs: пользователь > 0, группа < 0, канал или супергруппа -100..."
 MAX_MESSAGE_ID = 2**31 - 1
