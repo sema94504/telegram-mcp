@@ -5,14 +5,17 @@ import pytest
 from conftest import (
     ALICE,
     ALICE_ID,
+    BLOG_ID,
     BOT,
     DEV_ID,
     FORUM,
     FORUM_ID,
+    GROUP_ID,
     VOICE,
     FakeTelegramClient,
     Harness,
     default_chats,
+    discussion_chats,
     forum_chat,
     forum_topic,
     make_harness,
@@ -20,7 +23,7 @@ from conftest import (
     topic_header,
 )
 from mcp.server.mcpserver.exceptions import ToolError
-from telethon import errors
+from telethon import errors, utils
 from telethon.tl import functions, types
 
 STRANGER = types.User(id=77, first_name="Bob", access_hash=107)
@@ -29,6 +32,11 @@ STRANGER = types.User(id=77, first_name="Bob", access_hash=107)
 @pytest.fixture
 def forum() -> Harness:
     return make_harness(FakeTelegramClient([*default_chats(), forum_chat()]))
+
+
+@pytest.fixture
+def blog() -> Harness:
+    return make_harness(FakeTelegramClient([*default_chats(), *discussion_chats()]))
 
 
 def message_ids(data: dict) -> list[int]:
@@ -196,3 +204,33 @@ async def test_thread_id_must_be_positive(forum: Harness) -> None:
     with pytest.raises(ToolError, match="thread_id"):
         await forum.call("search_messages", query="x", chat_id=FORUM_ID, thread_id=-1)
     assert forum.client.calls == []
+
+
+async def test_thread_id_on_channel_returns_comments_from_discussion_group(blog: Harness) -> None:
+    data = await blog.call("get_messages", chat_id=BLOG_ID, thread_id=801)
+    assert data["chat"]["id"] == GROUP_ID
+    assert [m["id"] for m in data["messages"]] == [903, 902]
+    assert (data["channel"]["id"], data["post_id"]) == (BLOG_ID, 801)
+    assert "thread_id" not in data
+    assert blog.client.forbidden_calls() == []
+
+
+async def test_discussion_root_is_message_with_smallest_id(blog: Harness) -> None:
+    ref = await blog.gateway.thread(await blog.gateway.resolve(BLOG_ID), 801)
+    assert (utils.get_peer_id(ref.entity), ref.top_id, ref.post_id) == (GROUP_ID, 901, 801)
+
+
+async def test_post_shows_comments_count(blog: Harness) -> None:
+    posts = {m["id"]: m for m in (await blog.call("get_messages", chat_id=BLOG_ID))["messages"]}
+    assert posts[801]["comments_count"] == 2
+    assert "comments_count" not in posts[802]
+
+
+async def test_post_without_discussion_is_a_clear_error(blog: Harness) -> None:
+    with pytest.raises(ToolError, match="нет обсуждения"):
+        await blog.call("get_messages", chat_id=BLOG_ID, thread_id=802)
+
+
+async def test_search_in_comments(blog: Harness) -> None:
+    data = await blog.call("search_messages", query="второй", chat_id=BLOG_ID, thread_id=801)
+    assert ([m["id"] for m in data["messages"]], data["chat"]["id"]) == ([903], GROUP_ID)

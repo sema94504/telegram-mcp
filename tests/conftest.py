@@ -65,6 +65,10 @@ PUBLIC = types.Channel(
     username="publicchan",
     access_hash=106,
 )
+BLOG = types.Channel(id=80, title="Blog", photo=types.ChatPhotoEmpty(), date=BASE, broadcast=True, access_hash=108)
+GROUP = types.Channel(
+    id=70, title="Blog chat", photo=types.ChatPhotoEmpty(), date=BASE, megagroup=True, access_hash=109
+)
 
 ALICE_ID = utils.get_peer_id(ALICE)
 BOT_ID = utils.get_peer_id(BOT)
@@ -73,6 +77,8 @@ DEV_ID = utils.get_peer_id(DEV)
 NEWS_ID = utils.get_peer_id(NEWS)
 FORUM_ID = utils.get_peer_id(FORUM)
 PUBLIC_ID = utils.get_peer_id(PUBLIC)
+BLOG_ID = utils.get_peer_id(BLOG)
+GROUP_ID = utils.get_peer_id(GROUP)
 
 
 def topic_header(top_id: int, reply_to: int | None = None) -> types.MessageReplyHeader:
@@ -167,6 +173,7 @@ class FakeChat:
     participants: list[Any] | None = None
     participants_error: Exception | None = None
     topics: list[Any] = field(default_factory=list)
+    discussion: dict[int, tuple[int, list[int]]] = field(default_factory=dict)
 
     @property
     def peer_id(self) -> int:
@@ -264,6 +271,29 @@ def forum_chat() -> FakeChat:
         ],
         topics=[forum_topic(501, "Релизы", 503, unread_count=2), forum_topic(510, "Флуд", 511, closed=True)],
     )
+
+
+def discussion_chats() -> list[FakeChat]:
+    comments = types.MessageReplies(replies=2, replies_pts=0, comments=True, channel_id=GROUP.id)
+    return [
+        FakeChat(
+            BLOG,
+            [
+                make_message(BLOG, 801, "пост с обсуждением", sender=BLOG, minutes=30, replies=comments),
+                make_message(BLOG, 802, "пост без обсуждения", sender=BLOG, minutes=31),
+            ],
+            discussion={801: (GROUP_ID, [905, 901])},
+        ),
+        FakeChat(
+            GROUP,
+            [
+                make_message(GROUP, 901, "пост с обсуждением", sender=BLOG, minutes=30),
+                make_message(GROUP, 902, "первый коммент", sender=ALICE, minutes=32, reply_to=901),
+                make_message(GROUP, 903, "второй коммент", sender=BOT, minutes=33, reply_to=901),
+                make_message(GROUP, 905, "", sender=BLOG, minutes=30, media=PHOTO),
+            ],
+        ),
+    ]
 
 
 class FakeTelegramClient:
@@ -469,7 +499,18 @@ class FakeTelegramClient:
             return self._forum_topics(request)
         if isinstance(request, functions.messages.SearchRequest):
             return self._search(request)
+        if isinstance(request, functions.messages.GetDiscussionMessageRequest):
+            return self._discussion(request)
         raise AssertionError(f"unexpected request {name}")
+
+    def _discussion(self, request: functions.messages.GetDiscussionMessageRequest) -> Any:
+        chat = self.chats[utils.get_peer_id(request.peer)]
+        if request.msg_id not in chat.discussion:
+            raise errors.MsgIdInvalidError(request=None)
+        group_id, ids = chat.discussion[request.msg_id]
+        group = self.chats[group_id]
+        by_id = {m.id: m for m in group.messages}
+        return SimpleNamespace(messages=[by_id[i] for i in ids], chats=[group.entity])
 
     def _forum_topics(self, request: functions.messages.GetForumTopicsRequest) -> Any:
         chat = self.chats[utils.get_peer_id(request.peer)]

@@ -40,6 +40,7 @@ from tg_mcp.telegram import (
     RequestTimeout,
     TelegramGateway,
     TelegramUnavailable,
+    ThreadRef,
     describe_rpc_error,
 )
 
@@ -105,6 +106,12 @@ def parse_sender(value: int | str | None) -> int | Literal["me"] | None:
 def check_thread_id(thread_id: int | None) -> None:
     if thread_id is not None and thread_id < 1:
         raise ToolError("thread_id должен быть положительным id темы или поста")
+
+
+def _thread_fields(thread: ThreadRef) -> dict[str, Any]:
+    if thread.channel is not None:
+        return {"channel": chat_ref(thread.channel), "post_id": thread.post_id}
+    return {"thread_id": thread.top_id}
 
 
 def _outward(count: int, pivot: int) -> list[int]:
@@ -247,9 +254,9 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             if around_id is not None and (offset_id is not None or since_dt is not None):
                 raise ToolError("around_id нельзя сочетать с offset_id и since")
             entity = await gateway.resolve(chat_id)
+            thread = await gateway.thread(entity, thread_id) if thread_id is not None else None
             top_id = None
-            if thread_id is not None:
-                thread = await gateway.thread(entity, thread_id)
+            if thread is not None:
                 entity, top_id = thread.entity, thread.top_id
             messages, has_more = await gateway.history(
                 entity, effective, offset_id=offset_id, since=since_dt, around_id=around_id, top_id=top_id
@@ -276,8 +283,8 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 "next_offset_id": items[-1]["id"] if more else None,
                 "truncated": truncated,
             }
-            if thread_id is not None:
-                payload["thread_id"] = thread_id
+            if thread is not None:
+                payload.update(_thread_fields(thread))
             if around_id is not None:
                 payload["around_id"] = around_id
                 payload["around_found"] = any(item.get("around") for item in items)
@@ -339,7 +346,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 if thread_id is not None:
                     thread = await gateway.thread(chat_entity, thread_id)
                     chat_entity, filters["top_id"] = thread.entity, thread.top_id
-                    payload["thread_id"] = thread_id
+                    payload.update(_thread_fields(thread))
                 messages, capped = await gateway.search(text, chat_entity, effective, **filters)
                 payload.update(scope="chat", chat=chat_ref(chat_entity))
             elif gateway.allowed_chats is None:
@@ -532,7 +539,8 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             "Сообщения чата от новых к старым: id, дата, автор, текст, reply_to, тип медиа (файлы не скачиваются). "
             "Пагинация: передай offset_id=next_offset_id из прошлого ответа. since ограничивает дату снизу. "
             "around_id: вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since. "
-            "thread_id: только сообщения темы форума (id из list_topics).",
+            "thread_id: только сообщения темы форума (id из list_topics) или комментарии к посту канала (id поста). "
+            "Комментарии лежат в группе обсуждения: chat в ответе - она, дальше используй её id и id её сообщений.",
         ),
         (
             search_messages,
@@ -541,7 +549,8 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             'from_user ("me" - свои сообщения), min_date (включительно), max_date (не включая), media_type. '
             "query можно не указывать, если задан фильтр; глобально без query - только с media_type. "
             'Пример: все мои сообщения в чате - chat_id и from_user="me". '
-            f"thread_id с chat_id: поиск внутри темы форума, до {THREAD_SEARCH_LIMIT} результатов.",
+            "thread_id с chat_id: поиск внутри темы форума или в комментариях к посту канала, "
+            f"до {THREAD_SEARCH_LIMIT} результатов.",
         ),
         (
             list_topics,

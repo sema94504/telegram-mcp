@@ -1,7 +1,19 @@
 import asyncio
 
 import pytest
-from conftest import ALICE_ID, DEV_ID, FAMILY_ID, NEWS_ID, FakeTelegramClient, Harness, make_harness
+from conftest import (
+    ALICE_ID,
+    BLOG_ID,
+    DEV_ID,
+    FAMILY_ID,
+    GROUP_ID,
+    NEWS_ID,
+    FakeTelegramClient,
+    Harness,
+    default_chats,
+    discussion_chats,
+    make_harness,
+)
 from mcp.server.mcpserver.exceptions import ToolError
 from telethon import errors
 
@@ -128,3 +140,18 @@ async def test_search_skips_allowed_chat_with_telegram_error_and_goes_on() -> No
     assert "interrupted" not in data
     searched = [kw["peer"] for name, kw in harness.client.calls if name == "iter_messages"]
     assert searched == [NEWS_ID, ALICE_ID]
+
+
+async def test_comments_require_discussion_group_in_allowlist() -> None:
+    client = FakeTelegramClient([*default_chats(), *discussion_chats()])
+    only_channel = make_harness(client, ALLOWED_CHATS=str(BLOG_ID))
+    with pytest.raises(ToolError, match=rf"{GROUP_ID}.*ALLOWED_CHATS"):
+        await only_channel.call("get_messages", chat_id=BLOG_ID, thread_id=801)
+    with pytest.raises(ToolError, match=rf"{GROUP_ID}.*ALLOWED_CHATS"):
+        await only_channel.call("search_messages", query="коммент", chat_id=BLOG_ID, thread_id=801)
+    assert "iter_messages" not in client.call_names()
+    assert "SearchRequest" not in client.call_names()
+    both = make_harness(
+        FakeTelegramClient([*default_chats(), *discussion_chats()]), ALLOWED_CHATS=f"{BLOG_ID},{GROUP_ID}"
+    )
+    assert (await both.call("get_messages", chat_id=BLOG_ID, thread_id=801))["count"] == 2

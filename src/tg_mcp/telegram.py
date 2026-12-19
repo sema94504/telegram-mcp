@@ -91,6 +91,16 @@ class NotForum(GatewayError):
         super().__init__(f"Чат {chat_id} не является форумом")
 
 
+class NoDiscussion(GatewayError):
+    def __init__(self, post_id: int) -> None:
+        super().__init__(f"У поста {post_id} нет обсуждения")
+
+
+class DiscussionNotAllowed(GatewayError):
+    def __init__(self, group_id: int) -> None:
+        super().__init__(f"Комментарии лежат в группе обсуждения {group_id}: добавьте её в ALLOWED_CHATS")
+
+
 class StartupError(RuntimeError):
     pass
 
@@ -558,7 +568,19 @@ class TelegramGateway:
     async def thread(self, entity: Any, thread_id: int) -> ThreadRef:
         if isinstance(entity, types.Channel) and entity.megagroup:
             return ThreadRef(entity, thread_id)
-        raise ThreadUnsupported()
+        if not (isinstance(entity, types.Channel) and entity.broadcast):
+            raise ThreadUnsupported()
+        request = functions.messages.GetDiscussionMessageRequest(peer=entity, msg_id=thread_id)
+        try:
+            result = await self._run("get_discussion_message", lambda: self._client(request))
+        except errors.MsgIdInvalidError:
+            raise NoDiscussion(thread_id) from None
+        root = min(result.messages, key=lambda m: m.id)
+        group = next(c for c in result.chats if c.id == root.peer_id.channel_id)
+        group_id = utils.get_peer_id(group)
+        if not self.is_allowed(group_id):
+            raise DiscussionNotAllowed(group_id)
+        return ThreadRef(group, root.id, channel=entity, post_id=thread_id)
 
     async def unread_dialogs(self) -> list[Any]:
         async def collect() -> list[Any]:
