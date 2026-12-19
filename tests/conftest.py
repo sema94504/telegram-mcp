@@ -426,10 +426,6 @@ class FakeTelegramClient:
     def is_connected(self) -> bool:
         return self.connected
 
-    async def is_user_authorized(self) -> bool:
-        self._record("is_user_authorized")
-        return self.authorized
-
     async def disconnect(self) -> None:
         self._record("disconnect")
         self.connected = False
@@ -582,6 +578,10 @@ class FakeTelegramClient:
         self._record(name)
         self.requests.append(request)
         await self._enter(name)
+        if isinstance(request, functions.updates.GetStateRequest):
+            if not self.authorized:
+                raise errors.AuthKeyUnregisteredError(request=None)
+            return types.updates.State(pts=1, qts=0, date=BASE, seq=0, unread_count=0)
         if isinstance(request, functions.users.GetFullUserRequest):
             chat = self.chats[utils.get_peer_id(request.id)]
             return SimpleNamespace(full_user=SimpleNamespace(about=chat.about))

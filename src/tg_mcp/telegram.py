@@ -150,6 +150,14 @@ class SessionInvalid(GatewayError):
         super().__init__("Сессия Telegram недействительна: запустите login.py")
 
 
+class SessionInvalidAfterSend(GatewayError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Сессия Telegram недействительна: запустите login.py. "
+            "Сообщение могло уйти: после входа проверьте get_messages перед повтором"
+        )
+
+
 class StartupError(RuntimeError):
     pass
 
@@ -299,7 +307,7 @@ class TelegramGateway:
         try:
             async with asyncio.timeout(self._startup_timeout):
                 await self._client.connect()
-                authorized = await self._client.is_user_authorized()
+                await self._client(functions.updates.GetStateRequest())
         except TimeoutError:
             await self._safe_disconnect()
             raise StartupError(
@@ -308,15 +316,12 @@ class TelegramGateway:
         except OSError as exc:
             await self._safe_disconnect()
             raise StartupError(f"Нет связи с Telegram: {exc}") from None
-        except SESSION_ERRORS as exc:
+        except (*SESSION_ERRORS, errors.UnauthorizedError) as exc:
             await self._mark_session_invalid(type(exc).__name__)
             return
         except Exception as exc:
             await self._safe_disconnect()
             raise StartupError(f"Не удалось подключиться к Telegram: {type(exc).__name__}") from None
-        if not authorized:
-            await self._mark_session_invalid("not_authorized")
-            return
         logger.info("telegram connected")
         try:
             async with asyncio.timeout(self._startup_timeout):
@@ -369,7 +374,8 @@ class TelegramGateway:
         try:
             async with asyncio.timeout(RECONNECT_TIMEOUT):
                 await self._client.connect()
-        except (OSError, TimeoutError):
+        except (OSError, TimeoutError, errors.AuthKeyNotFound) as exc:
+            logger.warning("telegram reconnect failed: %s", type(exc).__name__)
             raise TelegramUnavailable() from None
 
     @staticmethod
@@ -392,7 +398,7 @@ class TelegramGateway:
         except TimeoutError:
             logger.warning("telegram op=%s: no response in %ss", op, timeout)
             raise RequestTimeout(timeout) from None
-        except OSError as exc:
+        except (OSError, errors.AuthKeyNotFound) as exc:
             logger.warning("telegram op=%s: connection lost (%s)", op, type(exc).__name__)
             raise TelegramUnavailable() from None
 
@@ -560,7 +566,7 @@ class TelegramGateway:
             budget.send_issued = True
             try:
                 return await self._client.send_message(entity, text, formatting_entities=entities, reply_to=reply_to)
-            except errors.FloodError:
+            except (errors.FloodError, *SESSION_ERRORS):
                 budget.send_issued = False
                 raise
 
@@ -572,6 +578,10 @@ class TelegramGateway:
             if not budget.send_issued:
                 raise
             raise SendUnconfirmed("Связь с Telegram прервалась") from None
+        except SessionInvalid:
+            if not budget.send_issued:
+                raise
+            raise SessionInvalidAfterSend() from None
         if sent is None:
             raise SendUnconfirmed()
         return sent

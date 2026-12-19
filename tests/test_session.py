@@ -72,6 +72,21 @@ async def test_network_error_on_reconnect_is_still_unavailable_not_degraded() ->
     assert (alerts, h.gateway.session_error) == ([], None)
 
 
+@pytest.mark.parametrize("on_reconnect", [False, True], ids=["request", "reconnect"])
+async def test_auth_key_not_found_is_retryable_not_degraded(on_reconnect: bool) -> None:
+    alerts, on_invalid = recorder()
+    h = make_harness(on_session_invalid=on_invalid)
+    if on_reconnect:
+        h.client.connected = False
+        h.client.connect_error = errors.AuthKeyNotFound()
+    else:
+        h.client.op_errors["iter_dialogs"] = errors.AuthKeyNotFound()
+    with pytest.raises(ToolError) as excinfo:
+        await h.call("list_dialogs")
+    assert str(excinfo.value).endswith(": Нет связи с Telegram, повторите позже")
+    assert (alerts, h.gateway.session_error) == ([], None)
+
+
 async def test_revoked_session_fails_multi_chat_tool_as_a_whole() -> None:
     alerts, on_invalid = recorder()
     h = make_harness(on_session_invalid=on_invalid)

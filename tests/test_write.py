@@ -185,8 +185,9 @@ async def send_error(harness: Harness) -> str:
         ({"request_timeout": 0.05}, None, "Telegram не ответил за 0.05 с"),
         ({"tool_timeout": 0.05}, None, "Вызов не уложился в TOOL_TIMEOUT=0.05 с"),
         ({}, ConnectionError(), "Связь с Telegram прервалась"),
+        ({}, errors.AuthKeyNotFound(), "Связь с Telegram прервалась"),
     ],
-    ids=["request_timeout", "tool_deadline", "connection_lost"],
+    ids=["request_timeout", "tool_deadline", "connection_lost", "auth_key_not_found"],
 )
 async def test_send_failure_after_request_says_it_may_have_gone(
     timeouts: dict[str, float], error: Exception | None, reason: str
@@ -198,6 +199,31 @@ async def test_send_failure_after_request_says_it_may_have_gone(
         client.op_errors["send_message"] = error
     harness = make_harness(client, **timeouts)
     assert await send_error(harness) == f"{reason}: {MAY_HAVE_GONE}"
+    assert client.write_calls() == ["send_message"]
+
+
+async def test_send_in_flight_when_session_is_invalidated_may_have_gone() -> None:
+    client = FakeTelegramClient()
+    client.hang.add("send_message")
+    client.op_errors["iter_dialogs"] = errors.AuthKeyDuplicatedError(request=None)
+    harness = make_harness(client)
+    sending = asyncio.create_task(send_error(harness))
+    while not client.pending:
+        await asyncio.sleep(0)
+    with pytest.raises(ToolError, match="login.py"):
+        await harness.call("list_dialogs")
+    assert await sending == (
+        "Сессия Telegram недействительна: запустите login.py. "
+        "Сообщение могло уйти: после входа проверьте get_messages перед повтором"
+    )
+    assert client.write_calls() == ["send_message"]
+
+
+async def test_send_rejected_for_invalid_session_did_not_go() -> None:
+    client = FakeTelegramClient()
+    client.op_errors["send_message"] = errors.AuthKeyUnregisteredError(request=None)
+    harness = make_harness(client)
+    assert await send_error(harness) == "Сессия Telegram недействительна: запустите login.py"
     assert client.write_calls() == ["send_message"]
 
 
