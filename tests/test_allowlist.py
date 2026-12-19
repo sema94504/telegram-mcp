@@ -55,6 +55,7 @@ async def test_list_dialogs_query_and_cursor_stay_within_allowed(limited: Harnes
         ("list_topics", {}),
         ("get_media", {"message_id": 1}),
         ("send_message", {"text": "привет"}),
+        ("save_draft", {"text": "привет"}),
     ],
 )
 async def test_chat_tools_refuse_foreign_chat_without_touching_telegram(

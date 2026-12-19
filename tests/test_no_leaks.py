@@ -41,6 +41,7 @@ PDF_TEXT = "secret-file-content-5151"
 FILE_NAME = "секретное-имя-файла-6161"
 TRANSCRIPT = "секретная-расшифровка-6262"
 SENT_TEXT = "секретный-отправляемый-текст-8181"
+DRAFT_TEXT = "секретный-текст-черновика-8282"
 
 
 def leaky_client() -> FakeTelegramClient:
@@ -99,6 +100,7 @@ def assert_clean(text: str) -> None:
         FILE_NAME,
         TRANSCRIPT,
         SENT_TEXT,
+        DRAFT_TEXT,
         SESSION,
         SECRET,
         API_HASH,
@@ -204,6 +206,24 @@ async def test_sent_text_is_not_logged(debug_logging: None, caplog: pytest.LogCa
     assert "tool=send_message" in caplog.text
     assert f"text_len={len(SENT_TEXT) + 4}" in caplog.text
     assert "sent_id=2" in caplog.text
+    assert "error=rpc:ChatWriteForbiddenError" in caplog.text
+    assert_clean(caplog.text)
+
+
+async def test_draft_text_is_not_logged(debug_logging: None, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    harness = make_harness(FakeTelegramClient([FakeChat(DEV, [make_message(DEV, 1, "привет", minutes=1)])]))
+    await harness.call("save_draft", chat_id=DEV_ID, text=f"**{DRAFT_TEXT}**", reply_to=1)
+    await harness.call("save_draft", chat_id=DEV_ID, text="")
+    with pytest.raises(ToolError):
+        await harness.call("save_draft", chat_id=DEV_ID, text=DRAFT_TEXT * 200)
+    harness.client.op_errors["SaveDraftRequest"] = errors.ChatWriteForbiddenError(request=None)
+    with pytest.raises(ToolError):
+        await harness.call("save_draft", chat_id=DEV_ID, text=DRAFT_TEXT, format="plain")
+
+    assert "tool=save_draft" in caplog.text
+    assert f"chat_id={DEV_ID} reply_to=1 text_len={len(DRAFT_TEXT) + 4}" in caplog.text
+    assert "text_len=0 cleared=True" in caplog.text
     assert "error=rpc:ChatWriteForbiddenError" in caplog.text
     assert_clean(caplog.text)
 

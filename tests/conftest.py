@@ -56,7 +56,7 @@ WRITE_CALLS = frozenset(
         "SendReactionRequest",
     }
 )
-ALLOWED_WRITES: dict[str, set[str]] = {"send_message": {"send_message"}}
+ALLOWED_WRITES: dict[str, set[str]] = {"send_message": {"send_message"}, "save_draft": {"SaveDraftRequest"}}
 
 ME = types.User(id=1, first_name="Me", is_self=True, access_hash=100)
 ALICE = types.User(id=10, first_name="Alice", last_name="Smith", username="alice", access_hash=101)
@@ -363,6 +363,7 @@ class FakeTelegramClient:
         self.cached: set[int] = set(self.chats)
         self.filter_from_fails = False
         self.requests: list[Any] = []
+        self.drafts: dict[int, tuple[str, list[Any], int | None]] = {}
 
     def _record(self, name: str, **kwargs: Any) -> None:
         self.calls.append((name, kwargs))
@@ -581,7 +582,18 @@ class FakeTelegramClient:
             return self._discussion(request)
         if isinstance(request, functions.messages.TranscribeAudioRequest):
             return self._transcribe(request)
+        if isinstance(request, functions.messages.SaveDraftRequest):
+            return self._save_draft(request)
         raise AssertionError(f"unexpected request {name}")
+
+    def _save_draft(self, request: functions.messages.SaveDraftRequest) -> bool:
+        peer = utils.get_peer_id(request.peer)
+        if not request.message:
+            self.drafts.pop(peer, None)
+            return True
+        reply_to = request.reply_to.reply_to_msg_id if request.reply_to is not None else None
+        self.drafts[peer] = (request.message, list(request.entities or []), reply_to)
+        return True
 
     def _transcribe(self, request: functions.messages.TranscribeAudioRequest) -> Any:
         answers = self.chats[utils.get_peer_id(request.peer)].transcripts[request.msg_id]

@@ -27,6 +27,8 @@ FORMAT_HELP = (
 )
 REPLY_HELP = "Ответить на сообщение с этим id из этого чата (с thread_id поста канала - из группы обсуждения)"
 THREAD_HELP = "Тема форума (id из list_topics, 1 - общая тема) или пост канала (id поста) для комментария"
+DRAFT_TEXT_HELP = f"Текст черновика, до {MAX_MESSAGE_CHARS} символов после разбора разметки; пустой - очистить черновик"
+DRAFT_REPLY_HELP = "Черновик ответа на сообщение с этим id из этого чата"
 
 Format = Literal["markdown", "plain"]
 
@@ -82,6 +84,30 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
 
         return await invoke("send_message", fields, impl, gateway, timeout)
 
+    async def save_draft(
+        chat_id: Annotated[int, Field(description=CHAT_ID_HELP)],
+        text: Annotated[str, Field(description=DRAFT_TEXT_HELP)],
+        reply_to: Annotated[int | None, Field(description=DRAFT_REPLY_HELP)] = None,
+        format: Annotated[Format, Field(description=FORMAT_HELP)] = "markdown",
+    ) -> str:
+        fields: dict[str, Any] = {"chat_id": chat_id, "reply_to": reply_to, "text_len": len(text)}
+
+        async def impl() -> Payload:
+            check_message_id("reply_to", reply_to)
+            body, entities = prepare_text(text, format)
+            entity = await gateway.resolve(chat_id)
+            if not body.strip():
+                await gateway.save_draft(entity, "", [])
+                fields["cleared"] = True
+                return {"chat": chat_ref(entity), "cleared": True}, 1
+            await gateway.save_draft(entity, body, entities, reply_to=reply_to)
+            draft: dict[str, Any] = {"text_length": len(body)}
+            if reply_to is not None:
+                draft["reply_to"] = reply_to
+            return {"chat": chat_ref(entity), "draft": draft}, 1
+
+        return await invoke("save_draft", fields, impl, gateway, timeout)
+
     tools: list[tuple[Callable[..., Awaitable[str]], str, str, ToolAnnotations]] = [
         (
             send_message,
@@ -94,6 +120,18 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             "или комментарием к посту канала (id поста): комментарий уходит в группу обсуждения, "
             "chat в ответе - она, рядом channel и post_id. Ответ: sent - id, date и link отправленного.",
             SEND,
+        ),
+        (
+            save_draft,
+            "Сохранить черновик",
+            "Сохранить черновик в чате, только по явной просьбе пользователя: сообщение не отправляется, "
+            "пользователь сам отправит его из клиента Telegram. Заменяет текущий черновик чата; "
+            "пустой text (или только пробелы) очищает черновик. "
+            f"text до {MAX_MESSAGE_CHARS} символов после разбора разметки, длиннее - ошибка. "
+            "format=markdown (по умолчанию) - тот же диалект, что в текстах get_messages; plain - текст как есть. "
+            "reply_to - черновик ответа на сообщение этого чата. "
+            "Ответ: draft с text_length (и reply_to, если задан) или cleared: true.",
+            DRAFT,
         ),
     ]
     for fn, title, description, annotations in tools:

@@ -95,11 +95,12 @@ async def test_full_mcp_cycle_on_secret_path() -> None:
         "list_topics",
         "get_media",
         "send_message",
+        "save_draft",
     }
-    assert len(tools) == 9
+    assert len(tools) == 10
     for tool in tools:
         annotations = tool["annotations"]
-        assert annotations["readOnlyHint"] is (tool["name"] != "send_message")
+        assert annotations["readOnlyHint"] is (tool["name"] not in {"send_message", "save_draft"})
         assert annotations["destructiveHint"] is False
     assert result.get("isError") is not True
     payload = json.loads(result["content"][0]["text"])

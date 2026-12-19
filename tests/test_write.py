@@ -31,7 +31,10 @@ READ_TOOL_CALLS = [
     ("list_topics", {"chat_id": FORUM_ID}),
     ("get_media", {"chat_id": DEV_ID, "message_id": 103}),
 ]
-WRITE_TOOL_CALLS = [("send_message", {"chat_id": ALICE_ID, "text": "ок"})]
+WRITE_TOOL_CALLS = [
+    ("send_message", {"chat_id": ALICE_ID, "text": "ок"}),
+    ("save_draft", {"chat_id": ALICE_ID, "text": "ок"}),
+]
 
 
 @pytest.fixture
@@ -64,6 +67,8 @@ async def test_every_tool_is_classified_and_annotated(full: Harness) -> None:
         assert tool.annotations.open_world_hint is True
     assert tools["send_message"].annotations.idempotent_hint is False
     assert tools["send_message"].annotations.destructive_hint is False
+    assert tools["save_draft"].annotations.idempotent_hint is True
+    assert tools["save_draft"].annotations.destructive_hint is False
 
 
 async def test_send_markdown_becomes_entities(full: Harness) -> None:
@@ -166,3 +171,63 @@ async def test_send_rejects_bad_reply_or_thread_without_writing(
     with pytest.raises(ToolError, match=error):
         await full.call("send_message", text="текст", **args)
     assert full.client.write_calls() == []
+
+
+async def test_save_draft_stores_text_without_sending(full: Harness) -> None:
+    data = await full.call("save_draft", chat_id=ALICE_ID, text="**черновик**", reply_to=3)
+    assert full.client.drafts[ALICE_ID][0] == "черновик"
+    assert full.client.drafts[ALICE_ID][2] == 3
+    assert data["draft"] == {"text_length": 8, "reply_to": 3}
+    assert "send_message" not in full.client.call_names()
+
+
+async def test_save_draft_with_empty_text_clears(full: Harness) -> None:
+    await full.call("save_draft", chat_id=ALICE_ID, text="x")
+    assert (await full.call("save_draft", chat_id=ALICE_ID, text=""))["cleared"] is True
+    assert ALICE_ID not in full.client.drafts
+
+
+async def test_save_draft_rejects_too_long_text(full: Harness) -> None:
+    with pytest.raises(ToolError, match="4096"):
+        await full.call("save_draft", chat_id=ALICE_ID, text="я" * 4097)
+
+
+async def test_save_draft_markdown_becomes_entities(full: Harness) -> None:
+    data = await full.call("save_draft", chat_id=DEV_ID, text="**важно** [тут](https://e.x)")
+    text, entities, reply_to = full.client.drafts[DEV_ID]
+    assert (text, reply_to) == ("важно тут", None)
+    assert [type(e).__name__ for e in entities] == ["MessageEntityBold", "MessageEntityTextUrl"]
+    assert data == {"chat": data["chat"], "draft": {"text_length": 9}}
+    assert data["chat"]["id"] == DEV_ID
+
+
+async def test_save_draft_plain_keeps_literal_delimiters(full: Harness) -> None:
+    await full.call("save_draft", chat_id=ALICE_ID, text="**не жирный**", format="plain")
+    assert full.client.drafts[ALICE_ID] == ("**не жирный**", [], None)
+    assert full.client.requests[-1].entities is None
+
+
+@pytest.mark.parametrize("text", ["", "   ", "**  **"])
+async def test_save_draft_blank_text_clears_without_reply(full: Harness, text: str) -> None:
+    await full.call("save_draft", chat_id=ALICE_ID, text="старый", reply_to=3)
+    data = await full.call("save_draft", chat_id=ALICE_ID, text=text, reply_to=3)
+    assert data == {"chat": data["chat"], "cleared": True}
+    request = full.client.requests[-1]
+    assert (request.message, request.entities, request.reply_to) == ("", None, None)
+    assert ALICE_ID not in full.client.drafts
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        ({"text": "я" * 4097, "format": "plain"}, "4096"),
+        ({"text": "черновик", "reply_to": 0}, "reply_to"),
+        ({"text": "черновик", "reply_to": 2**31}, "reply_to"),
+    ],
+)
+async def test_save_draft_rejects_bad_arguments_without_telegram(
+    full: Harness, args: dict[str, Any], error: str
+) -> None:
+    with pytest.raises(ToolError, match=error):
+        await full.call("save_draft", chat_id=ALICE_ID, **args)
+    assert full.client.calls == []

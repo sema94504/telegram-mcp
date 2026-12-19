@@ -478,6 +478,15 @@ class TelegramGateway:
             raise SendUnconfirmed()
         return sent
 
+    async def save_draft(self, entity: Any, text: str, entities: list[Any], *, reply_to: int | None = None) -> None:
+        request = functions.messages.SaveDraftRequest(
+            peer=entity,
+            message=text,
+            entities=entities or None,
+            reply_to=types.InputReplyToMessage(reply_to_msg_id=reply_to) if reply_to else None,
+        )
+        await self._run("save_draft", lambda: self._client(request))
+
     async def download(self, message: Any, *, thumb: str | None = None) -> bytes:
         data = await self._run(
             "download_media",
