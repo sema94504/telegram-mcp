@@ -32,7 +32,7 @@ class Settings:
     allowed_hosts: tuple[str, ...] = LOCAL_HOSTS
     api_key: str | None = field(default=None, repr=False)
     rate_limit_per_min: int = 60
-    max_text_chars: int = 4000
+    max_text_chars: int = 10_000
     max_response_chars: int = 100_000
     flood_wait_max: int = 30
     tool_timeout: float = 200
@@ -126,7 +126,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         raise ConfigError(f"AUTH_MODE должен быть одним из: {', '.join(m.value for m in AuthMode)}") from None
 
     max_response_chars = _int(env, "MAX_RESPONSE_CHARS", 100_000, 5_000, 1_000_000)
-    max_text_chars = _int(env, "MAX_TEXT_CHARS", 4000, 100)
+    max_text_chars = _int(env, "MAX_TEXT_CHARS", 10_000, 100)
     if max_text_chars > max_response_chars // 4:
         raise ConfigError("MAX_TEXT_CHARS должен быть не больше четверти MAX_RESPONSE_CHARS")
 

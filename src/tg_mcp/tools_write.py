@@ -10,7 +10,7 @@ from telethon.tl import types
 
 from tg_mcp.config import Settings
 from tg_mcp.limits import MAX_MESSAGE_CHARS
-from tg_mcp.serializers import chat_ref, write_result
+from tg_mcp.serializers import chat_ref, render_text, write_result
 from tg_mcp.telegram import TelegramGateway
 from tg_mcp.tool_runtime import CHAT_ID_HELP, Payload, check_message_id, invoke
 
@@ -65,6 +65,7 @@ def prepare_text(text: str, fmt: str) -> tuple[str, list[Any]]:
 
 def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings) -> None:
     timeout = settings.tool_timeout
+    max_text = settings.max_text_chars
 
     async def send_message(
         chat_id: Annotated[int, Field(description=CHAT_ID_HELP)],
@@ -146,6 +147,11 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             reason = own_message_reason(message, entity)
             if reason is not None:
                 raise ToolError(f"Сообщение {message_id} нельзя изменить: {reason}")
+            if len(render_text(message)) > max_text:
+                raise ToolError(
+                    f"Текст сообщения {message_id} длиннее MAX_TEXT_CHARS={max_text}: Claude видел его обрезанным, "
+                    "правка потеряла бы конец. Увеличьте MAX_TEXT_CHARS"
+                )
             edited = await gateway.edit(entity, message.id, body, entities)
             result = write_result(message if edited is None else edited, entity)
             return {"chat": chat_ref(entity), "edited": result}, 1
@@ -186,7 +192,7 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             "других админов. Чужое, пересланное или служебное сообщение - ошибка, правка в Telegram не отправляется. "
             f"text заменяет текст целиком, до {MAX_MESSAGE_CHARS} символов после разбора разметки; "
             "format - как у send_message: чтобы сохранить форматирование, передай текст из get_messages с правками; "
-            "у сообщения с text_truncated там неполный текст, правка им обрежет сообщение. "
+            "текст с text_truncated неполный, им не править. "
             "Если Telegram уже не даёт править старое сообщение, ошибка содержит его код "
             "(например MessageEditTimeExpiredError). Ответ: edited - id, date и link сообщения.",
             DESTRUCTIVE,

@@ -12,7 +12,7 @@ def test_defaults() -> None:
     assert settings.api_id == 12345
     assert settings.allowed_chats is None
     assert settings.rate_limit_per_min == 60
-    assert settings.max_text_chars == 4000
+    assert settings.max_text_chars == 10_000
     assert settings.max_response_chars == 100_000
     assert settings.flood_wait_max == 30
     assert settings.tool_timeout == 200

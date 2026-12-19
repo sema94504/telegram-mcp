@@ -361,3 +361,16 @@ async def test_edit_rejects_bad_arguments_without_telegram(full: Harness, args: 
     with pytest.raises(ToolError, match=error):
         await full.call("edit_message", chat_id=ALICE_ID, **args)
     assert full.client.calls == []
+
+
+async def test_edit_refuses_message_whose_text_was_seen_truncated() -> None:
+    bold = types.MessageEntityBold(offset=0, length=98)
+    long = make_message(ALICE, 1, "я" * 98, sender=ME, out=True, entities=[bold])
+    exact = make_message(ALICE, 2, "я" * 100, sender=ME, out=True)
+    harness = make_harness(FakeTelegramClient([FakeChat(ALICE, [long, exact])]), MAX_TEXT_CHARS=100)
+    with pytest.raises(ToolError, match="MAX_TEXT_CHARS=100.*обрезанным"):
+        await harness.call("edit_message", chat_id=ALICE_ID, message_id=1, text="x")
+    assert "edit_message" not in harness.client.call_names()
+    assert long.message == "я" * 98
+    await harness.call("edit_message", chat_id=ALICE_ID, message_id=2, text="x")
+    assert harness.client.write_calls() == ["edit_message"]
