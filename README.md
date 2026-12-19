@@ -297,6 +297,8 @@ uv run ruff check && uv run ruff format --check
 Тесты не ходят в Telegram: клиент Telethon заменён фейком (`tests/conftest.py`). Фейк записывает вызовы,
 и тесты проверяют, что сервер не вызывает `start()`, `sign_in` и методы пометки прочитанным.
 
+CI (`.github/workflows/ci.yml`) на каждый push и pull request выполняет те же команды с `uv sync --locked`.
+
 ```
 login.py                  интерактивный вход, печатает TG_SESSION
 src/tg_mcp/

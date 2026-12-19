@@ -24,3 +24,12 @@ def test_test_imports_are_declared_dependencies() -> None:
                 imported.add(node.module.split(".")[0])
     third_party = {name for name in imported if name not in sys.stdlib_module_names and name not in LOCAL_MODULES}
     assert {name.lower() for name in third_party} - available == set()
+
+
+def test_ci_workflow_runs_all_checks_with_pinned_uv() -> None:
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    for command in ("uv sync --locked", "uv run pytest", "uv run ruff check", "uv run ruff format --check"):
+        assert command in workflow
+    uv_version = re.search(r"astral-sh/uv:(\d+\.\d+\.\d+)", (ROOT / "Dockerfile").read_text()).group(1)
+    assert uv_version in workflow
+    assert "push" in workflow and "pull_request" in workflow
