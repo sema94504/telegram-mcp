@@ -11,7 +11,7 @@ from telethon.tl import types
 from tg_mcp.limits import to_json
 
 _CAMEL_RE = re.compile(r"(?<!^)(?=[A-Z])")
-_LINK_RE = re.compile(r"\[[^\]\n]*\]\([^)\s]+\)")
+_LINK_RE = re.compile(r"\[[^\]]*\]\([^)\s]+\)")
 
 
 def _snake(name: str) -> str:

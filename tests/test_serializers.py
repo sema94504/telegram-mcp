@@ -1,10 +1,10 @@
-import re
-
+import pytest
 from conftest import DEV, make_message
 from telethon import types
 from telethon.tl.types import MessageEntityBold, MessageEntityTextUrl
 
-from tg_mcp.serializers import message_to_dict, shrink_message
+from tg_mcp.limits import to_json
+from tg_mcp.serializers import cut_markdown, message_to_dict, shrink_message
 
 
 def test_text_keeps_hidden_links_and_formatting() -> None:
@@ -30,10 +30,27 @@ def test_truncation_counts_rendered_text_and_does_not_split_link() -> None:
     assert item["text_length"] == len("a" * 90 + " [ссылка](https://example.com/long)")
 
 
-def test_shrink_message_does_not_split_link() -> None:
-    item = {"id": 1, "date": None, "text": "[a](https://example.com/x) " * 50}
-    text = shrink_message(item, 200)["text"]
-    assert re.fullmatch(r"(\[a\]\(https://example\.com/x\) )*…", text)
+@pytest.mark.parametrize(
+    ("text", "max_chars", "expected"),
+    [
+        ("ab [cd](https://e/x) tail", 5, "ab "),
+        ("ab [cd](https://e/x) tail", 20, "ab [cd](https://e/x)"),
+        ("see [line1\nline2](https://e/x) tail", 10, "see "),
+    ],
+)
+def test_cut_markdown_cuts_before_split_link(text: str, max_chars: int, expected: str) -> None:
+    assert cut_markdown(text, max_chars) == expected
+
+
+@pytest.mark.parametrize("budget", range(120, 260, 7))
+def test_shrink_message_does_not_split_link(budget: int) -> None:
+    link = "[a](https://example.com/x)"
+    item = {"id": 1, "date": None, "text": f"{link} " * 50}
+    shrunk = shrink_message(item, budget)
+    text = shrunk["text"].removesuffix("…")
+    assert item["text"].startswith(text)
+    assert set(text.replace(link, "")) <= {" "}
+    assert len(to_json(shrunk)) + 1 <= budget
 
 
 def test_service_message_text_is_empty_string() -> None:
