@@ -22,6 +22,7 @@ from conftest import (
     make_harness,
     make_message,
 )
+from mcp.server.mcpserver.exceptions import ToolError
 from telethon import utils
 from telethon.tl import types
 
@@ -116,6 +117,48 @@ async def test_first_message_is_returned_even_if_it_does_not_fit_the_budget() ->
     assert [m["id"] for m in following["messages"]] == [2]
 
 
+async def test_around_budget_cut_keeps_anchor_and_trims_far_ends() -> None:
+    client = FakeTelegramClient([chat_with_long_messages(60, 1000)])
+    harness = make_harness(client, MAX_RESPONSE_CHARS=6000, MAX_TEXT_CHARS=1000)
+    raw = await harness.raw("get_messages", chat_id=DEV_ID, around_id=30, limit=20)
+    assert len(raw) <= 6000
+    data = json.loads(raw)
+    ids = [m["id"] for m in data["messages"]]
+    assert 30 in ids
+    assert ids == list(range(ids[0], ids[0] - len(ids), -1))
+    assert abs((ids[0] - 30) - (30 - ids[-1])) <= 1
+    assert [m["id"] for m in data["messages"] if m.get("around")] == [30]
+    assert data["around_found"] is True
+    assert data["truncated"] is True
+    assert (data["has_more"], data["next_offset_id"]) == (True, ids[-1])
+
+    following = await harness.call("get_messages", chat_id=DEV_ID, offset_id=data["next_offset_id"])
+    assert following["messages"][0]["id"] == ids[-1] - 1
+
+
+async def test_around_budget_cut_of_newer_side_only_has_no_next_page() -> None:
+    client = FakeTelegramClient([chat_with_long_messages(10, 1000)])
+    harness = make_harness(client, MAX_RESPONSE_CHARS=6000, MAX_TEXT_CHARS=1000)
+    data = json.loads(await harness.raw("get_messages", chat_id=DEV_ID, around_id=2, limit=6))
+    ids = [m["id"] for m in data["messages"]]
+    assert ids[-2:] == [2, 1]
+    assert 6 not in ids
+    assert data["truncated"] is True
+    assert (data["has_more"], data["next_offset_id"]) == (False, None)
+
+
+async def test_around_anchor_that_does_not_fit_is_shrunk_and_keeps_its_mark() -> None:
+    messages = [make_message(DEV, i, "\x01" * 1250, sender=ALICE, minutes=i) for i in range(1, 6)]
+    harness = make_harness(FakeTelegramClient([FakeChat(DEV, messages)]), MAX_RESPONSE_CHARS=5000, MAX_TEXT_CHARS=1250)
+    raw = await harness.raw("get_messages", chat_id=DEV_ID, around_id=3, limit=4)
+    assert len(raw) <= 5000
+    data = json.loads(raw)
+    assert [(m["id"], m.get("around")) for m in data["messages"]] == [(3, True)]
+    assert data["messages"][0]["text_truncated"] is True
+    assert data["around_found"] is True
+    assert (data["has_more"], data["next_offset_id"]) == (True, 3)
+
+
 async def test_get_unread_lists_chats_that_did_not_fit_the_budget() -> None:
     chats = []
     for index, entity in enumerate((DEV, NEWS, FAMILY)):
@@ -193,11 +236,19 @@ def test_cursor_round_trip_is_urlsafe_without_padding() -> None:
         b64(b'{"after":true}'),
         b64(b'{"after":1.5}'),
         b64(b"\xff\xfe"),
+        b64(b"[" * 200000),
+        b64(b'{"after":1,"pad":"' + b"x" * 64 + b'"}'),
     ],
 )
 def test_decode_cursor_rejects_garbage(value: str) -> None:
     with pytest.raises(ValueError):
         decode_cursor(value)
+
+
+async def test_list_dialogs_deeply_nested_cursor_is_a_cursor_error() -> None:
+    harness = make_harness()
+    with pytest.raises(ToolError, match="cursor не распознан"):
+        await harness.call("list_dialogs", cursor=b64(b"[" * 200000))
 
 
 def test_budget_accounts_for_items() -> None:

@@ -60,6 +60,10 @@ async def test_list_dialogs_query_matches_title_and_username(harness: Harness) -
     assert harness.client.forbidden_calls() == []
 
 
+async def test_list_dialogs_query_ignores_space_after_at(harness: Harness) -> None:
+    assert ids(await harness.call("list_dialogs", query="@ ali")) == [ALICE_ID]
+
+
 async def test_list_dialogs_query_scans_all_dialogs_not_first_limit(harness: Harness) -> None:
     assert ids(await harness.call("list_dialogs", query="helper", limit=1)) == [BOT_ID]
     assert harness.client.calls[-1] == ("iter_dialogs", {"limit": None})
@@ -193,6 +197,19 @@ async def test_get_messages_around_id_with_limit_one_returns_only_anchor(harness
     assert [(m["id"], m.get("around")) for m in data["messages"]] == [(3, True)]
     history = [kw for name, kw in harness.client.calls if name == "iter_messages"]
     assert history == [{"peer": ALICE_ID, "limit": 2, "offset_id": 4, "min_id": 0, "search": None}]
+
+
+async def test_get_messages_around_newest_fills_from_older_side(harness: Harness) -> None:
+    data = await harness.call("get_messages", chat_id=ALICE_ID, around_id=5, limit=4)
+    assert [m["id"] for m in data["messages"]] == [5, 4, 3, 2]
+    assert (data["has_more"], data["next_offset_id"]) == (True, 2)
+
+
+async def test_get_messages_around_oldest_fills_from_newer_side(harness: Harness) -> None:
+    data = await harness.call("get_messages", chat_id=ALICE_ID, around_id=1, limit=4)
+    assert [m["id"] for m in data["messages"]] == [4, 3, 2, 1]
+    assert [m["id"] for m in data["messages"] if m.get("around")] == [1]
+    assert (data["has_more"], data["next_offset_id"]) == (False, None)
 
 
 async def test_get_messages_rejects_non_positive_around_id(harness: Harness) -> None:

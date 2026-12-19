@@ -15,6 +15,7 @@ MAX_PARTICIPANTS = 200
 MAX_QUERY_CHARS = 256
 MAX_UNREAD_CHATS = 50
 ENVELOPE_RESERVE = 1500
+MAX_CURSOR_CHARS = 64
 
 logger = logging.getLogger("tg_mcp.limits")
 
@@ -32,6 +33,8 @@ def encode_cursor(peer_id: int) -> str:
 
 
 def decode_cursor(value: str) -> int:
+    if len(value) > MAX_CURSOR_CHARS:
+        raise ValueError("cursor")
     data = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
     after = data.get("after") if isinstance(data, dict) else None
     if not isinstance(after, int) or isinstance(after, bool):

@@ -62,6 +62,10 @@ def parse_since(value: str | None) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
+def _outward(count: int, pivot: int) -> list[int]:
+    return sorted(range(count), key=lambda i: (i - pivot, 0) if i >= pivot else (pivot - 1 - i, 1))
+
+
 def _fields(fields: dict[str, Any]) -> str:
     return " ".join(f"{k}={v}" for k, v in fields.items() if v is not None)
 
@@ -137,7 +141,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
         cursor: Annotated[str | None, Field(description="next_cursor из прошлого ответа: следующая страница")] = None,
     ) -> str:
         effective = clamp(limit)
-        text = (query or "").strip().removeprefix("@")
+        text = (query or "").strip().removeprefix("@").strip()
         position = (cursor or "").strip()
 
         async def impl() -> Payload:
@@ -199,16 +203,20 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             messages, has_more = await gateway.history(
                 entity, effective, offset_id=offset_id, since=since_dt, around_id=around_id
             )
-            budget = Budget(max_response)
             converted = [message_to_dict(m, max_text, chat=entity) for m in messages]
             for item in converted:
                 if item["id"] == around_id:
                     item["around"] = True
-            items = budget.fit(converted)
-            if converted and not items:
-                items = [shrink_message(converted[0], budget.remaining)]
+            pivot = sum(1 for m in messages if m.id > around_id) if around_id is not None else 0
+            order = _outward(len(converted), pivot)
+            budget = Budget(max_response)
+            kept = sorted(order[: len(budget.fit([converted[i] for i in order]))])
+            if order and not kept:
+                kept = order[:1]
+                converted[kept[0]] = shrink_message(converted[kept[0]], budget.remaining)
+            items = [converted[i] for i in kept]
             truncated = len(items) < len(messages)
-            more = (has_more or truncated) and bool(items)
+            more = bool(items) and (has_more or kept[-1] < len(converted) - 1)
             payload = {
                 "chat": chat_ref(entity),
                 "messages": items,
@@ -219,7 +227,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             }
             if around_id is not None:
                 payload["around_id"] = around_id
-                payload["around_found"] = any(m.id == around_id for m in messages)
+                payload["around_found"] = any(item.get("around") for item in items)
             return payload, len(items)
 
         fields = {

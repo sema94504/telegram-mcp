@@ -330,17 +330,21 @@ class TelegramGateway:
                 result.append(message)
             return result, False
 
+        async def newer_than(start: int, count: int) -> list[Any]:
+            if count <= 0:
+                return []
+            return [m async for m in self._client.iter_messages(entity, limit=count, offset_id=start, reverse=True)]
+
         async def collect_around(anchor: int) -> tuple[list[Any], bool]:
             newer_limit = limit // 2
-            older_limit = limit - newer_limit
-            newer: list[Any] = []
-            if newer_limit:
-                newer = [
-                    m
-                    async for m in self._client.iter_messages(entity, limit=newer_limit, offset_id=anchor, reverse=True)
-                ]
+            newer = await newer_than(anchor, newer_limit)
+            older_limit = limit - len(newer)
             older = [m async for m in self._client.iter_messages(entity, limit=older_limit + 1, offset_id=anchor + 1)]
-            return newer[::-1] + older[:older_limit], len(older) > older_limit
+            has_more = len(older) > older_limit
+            older = older[:older_limit]
+            if len(newer) == newer_limit:
+                newer += await newer_than(newer[-1].id if newer else anchor, limit - len(newer) - len(older))
+            return newer[::-1] + older, has_more
 
         if around_id is not None:
             return await self._run("iter_messages", lambda: collect_around(around_id))

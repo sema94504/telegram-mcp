@@ -55,6 +55,18 @@ def test_shrink_message_does_not_split_link(budget: int) -> None:
     assert len(to_json(shrunk)) + 1 <= budget
 
 
+def test_shrink_message_minimal_fallback_keeps_around_mark() -> None:
+    item = {"id": 3, "date": None, "sender": {"name": "я" * 500}, "text": "x" * 100, "around": True}
+    assert shrink_message(item, 10) == {
+        "id": 3,
+        "date": None,
+        "text": "",
+        "text_truncated": True,
+        "text_length": 100,
+        "around": True,
+    }
+
+
 def test_service_message_text_is_empty_string() -> None:
     msg = make_message(DEV, 1, action=types.MessageActionChatAddUser(users=[1]))
     assert message_to_dict(msg, 4000)["text"] == ""

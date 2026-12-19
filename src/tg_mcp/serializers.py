@@ -241,6 +241,8 @@ def shrink_message(item: dict[str, Any], max_chars: int) -> dict[str, Any]:
         text = text.removesuffix("…")
     length = item.get("text_length", len(text))
     best = {"id": item["id"], "date": item.get("date"), "text": "", "text_truncated": True, "text_length": length}
+    if item.get("around"):
+        best["around"] = True
     low, high = 0, len(text)
     while low <= high:
         middle = (low + high) // 2
