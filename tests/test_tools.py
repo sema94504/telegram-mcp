@@ -5,6 +5,8 @@ from conftest import (
     BOT_ID,
     DEV_ID,
     FAMILY_ID,
+    FORUM,
+    FORUM_ID,
     ME,
     NEWS_ID,
     FakeChat,
@@ -268,3 +270,14 @@ async def test_get_unread_skips_chat_with_telegram_error_and_goes_on(harness: Ha
     assert data["skipped_chats"] == [{"id": DEV_ID, "title": "Dev", "unread_count": 1, "error": "ChannelPrivateError"}]
     assert data["truncated"] is True
     assert "interrupted" not in data
+
+
+async def test_message_fields_use_resolved_chat_when_message_has_no_chat() -> None:
+    message = make_message(FORUM, 7, "в форуме", sender=ALICE)
+    message._chat = None
+    harness = make_harness(FakeTelegramClient([FakeChat(FORUM, [message], unread_count=1)]))
+    history = await harness.call("get_messages", chat_id=FORUM_ID)
+    found = await harness.call("search_messages", query="форуме", chat_id=FORUM_ID)
+    unread = await harness.call("get_unread")
+    for item in (history["messages"][0], found["messages"][0], unread["chats"][0]["messages"][0]):
+        assert (item.get("link"), item.get("topic_id")) == ("https://t.me/c/50/7", 1)

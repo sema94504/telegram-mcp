@@ -150,7 +150,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             entity = await gateway.resolve(chat_id)
             messages, has_more = await gateway.history(entity, effective, offset_id=offset_id, since=since_dt)
             budget = Budget(max_response)
-            converted = [message_to_dict(m, max_text) for m in messages]
+            converted = [message_to_dict(m, max_text, chat=entity) for m in messages]
             items = budget.fit(converted)
             if converted and not items:
                 items = [shrink_message(converted[0], budget.remaining)]
@@ -183,10 +183,11 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             if len(text) > MAX_QUERY_CHARS:
                 raise ToolError(f"query длиннее {MAX_QUERY_CHARS} символов")
             payload: dict[str, Any] = {}
+            chat_entity = None
             if chat_id is not None:
-                entity = await gateway.resolve(chat_id)
-                messages = await gateway.search(text, entity, effective)
-                payload.update(scope="chat", chat=chat_ref(entity))
+                chat_entity = await gateway.resolve(chat_id)
+                messages = await gateway.search(text, chat_entity, effective)
+                payload.update(scope="chat", chat=chat_ref(chat_entity))
             elif gateway.allowed_chats is None:
                 messages = await gateway.search(text, None, effective)
                 payload["scope"] = "global"
@@ -220,7 +221,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                     payload["chat_errors"] = failed
             with_chat = chat_id is None
             budget = Budget(max_response, reserve=ENVELOPE_RESERVE + len(to_json(payload)))
-            items = budget.fit([message_to_dict(m, max_text, with_chat=with_chat) for m in messages])
+            items = budget.fit([message_to_dict(m, max_text, with_chat=with_chat, chat=chat_entity) for m in messages])
             truncated = budget.exhausted or "not_searched_chat_ids" in payload
             payload.update(messages=items, count=len(items), truncated=truncated)
             return payload, len(items)
@@ -264,7 +265,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 if not budget.take(block):
                     stop = index
                     break
-                block["messages"] = budget.fit([message_to_dict(m, max_text) for m in messages])
+                block["messages"] = budget.fit([message_to_dict(m, max_text, chat=dialog.entity) for m in messages])
                 if len(block["messages"]) < len(messages):
                     block["truncated"] = True
                 chats.append(block)

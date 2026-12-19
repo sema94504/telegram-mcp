@@ -52,12 +52,32 @@ BOT = types.User(id=11, first_name="Helper", bot=True, username="helper_bot", ac
 FAMILY = types.Chat(id=20, title="Family", photo=types.ChatPhotoEmpty(), participants_count=3, date=BASE, version=1)
 DEV = types.Channel(id=30, title="Dev", photo=types.ChatPhotoEmpty(), date=BASE, megagroup=True, access_hash=103)
 NEWS = types.Channel(id=40, title="News", photo=types.ChatPhotoEmpty(), date=BASE, broadcast=True, access_hash=104)
+FORUM = types.Channel(
+    id=50, title="Forum", photo=types.ChatPhotoEmpty(), date=BASE, megagroup=True, forum=True, access_hash=105
+)
+PUBLIC = types.Channel(
+    id=60,
+    title="Public",
+    photo=types.ChatPhotoEmpty(),
+    date=BASE,
+    broadcast=True,
+    username="publicchan",
+    access_hash=106,
+)
 
 ALICE_ID = utils.get_peer_id(ALICE)
 BOT_ID = utils.get_peer_id(BOT)
 FAMILY_ID = utils.get_peer_id(FAMILY)
 DEV_ID = utils.get_peer_id(DEV)
 NEWS_ID = utils.get_peer_id(NEWS)
+FORUM_ID = utils.get_peer_id(FORUM)
+PUBLIC_ID = utils.get_peer_id(PUBLIC)
+
+
+def topic_header(top_id: int, reply_to: int | None = None) -> types.MessageReplyHeader:
+    if reply_to is None:
+        return types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=top_id)
+    return types.MessageReplyHeader(forum_topic=True, reply_to_msg_id=reply_to, reply_to_top_id=top_id)
 
 
 def make_message(
@@ -91,7 +111,7 @@ def make_message(
             reply_to=reply_to,
             **fields,
         )
-    msg._sender = sender if sender is not None else (chat if isinstance(chat, types.User) else None)
+    msg._sender = sender if sender is not None else (chat if isinstance(chat, types.User) and not out else None)
     msg._chat = chat
     return msg
 

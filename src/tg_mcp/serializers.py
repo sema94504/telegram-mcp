@@ -133,7 +133,80 @@ def media_info(media: Any) -> dict[str, Any] | None:
     return {"type": _snake(type(media).__name__.removeprefix("MessageMedia"))}
 
 
-def message_to_dict(message: Any, max_text_chars: int, *, with_chat: bool = False) -> dict[str, Any]:
+def topic_id(message: Any, chat: Any) -> int | None:
+    reply = getattr(message, "reply_to", None)
+    if isinstance(reply, types.MessageReplyHeader) and reply.forum_topic:
+        return reply.reply_to_top_id or reply.reply_to_msg_id
+    if isinstance(getattr(message, "action", None), types.MessageActionTopicCreate):
+        return message.id
+    if getattr(chat, "forum", False):
+        return 1
+    return None
+
+
+def message_link(message: Any, chat: Any) -> str | None:
+    if not isinstance(chat, types.Channel):
+        return None
+    username = chat.username or next((u.username for u in chat.usernames or [] if u.active), None)
+    link = f"https://t.me/{username}" if username else f"https://t.me/c/{chat.id}"
+    topic = topic_id(message, chat)
+    if topic is not None and topic != 1:
+        link += f"/{topic}"
+    return f"{link}/{message.id}"
+
+
+def _forwarded_from(message: Any) -> dict[str, Any] | None:
+    header = getattr(message, "fwd_from", None)
+    if header is None:
+        return None
+    info: dict[str, Any] = {}
+    if header.from_id is not None:
+        info["id"] = utils.get_peer_id(header.from_id)
+    name = header.from_name
+    forward = getattr(message, "forward", None)
+    if not name and forward is not None:
+        name = display_name(forward.chat) or display_name(forward.sender)
+    if name:
+        info["name"] = name
+    info["date"] = iso(header.date)
+    return info
+
+
+def _reactions(message: Any) -> list[dict[str, Any]]:
+    reactions = getattr(message, "reactions", None)
+    result = []
+    for entry in getattr(reactions, "results", None) or []:
+        reaction = entry.reaction
+        if isinstance(reaction, types.ReactionEmoji):
+            emoji = reaction.emoticon
+        elif isinstance(reaction, types.ReactionCustomEmoji):
+            emoji = "custom"
+        else:
+            emoji = _snake(type(reaction).__name__.removeprefix("Reaction"))
+        result.append({"emoji": emoji, "count": entry.count})
+    return result
+
+
+def _details(message: Any, chat: Any) -> dict[str, Any]:
+    replies = getattr(message, "replies", None)
+    edit_date = None if getattr(message, "edit_hide", False) else getattr(message, "edit_date", None)
+    details = {
+        "link": message_link(message, chat),
+        "forwarded_from": _forwarded_from(message),
+        "reactions": _reactions(message),
+        "views": getattr(message, "views", None),
+        "edit_date": iso(edit_date),
+        "pinned": getattr(message, "pinned", None),
+        "post_author": getattr(message, "post_author", None),
+        "comments_count": replies.replies if replies is not None and replies.comments else None,
+        "topic_id": topic_id(message, chat),
+    }
+    return {key: value for key, value in details.items() if value}
+
+
+def message_to_dict(message: Any, max_text_chars: int, *, with_chat: bool = False, chat: Any = None) -> dict[str, Any]:
+    if chat is None:
+        chat = getattr(message, "chat", None)
     full = render_text(message)
     cut = len(full) > max_text_chars
     text = cut_markdown(full, max_text_chars) + "…" if cut else full
@@ -146,7 +219,7 @@ def message_to_dict(message: Any, max_text_chars: int, *, with_chat: bool = Fals
         "reply_to": getattr(reply, "reply_to_msg_id", None),
     }
     if with_chat:
-        item["chat"] = chat_ref(getattr(message, "chat", None), getattr(message, "chat_id", None))
+        item["chat"] = chat_ref(chat, getattr(message, "chat_id", None))
     if cut:
         item["text_truncated"] = True
         item["text_length"] = len(full)
@@ -158,8 +231,7 @@ def message_to_dict(message: Any, max_text_chars: int, *, with_chat: bool = Fals
         item["service"] = _snake(type(action).__name__.removeprefix("MessageAction"))
     if getattr(message, "out", False):
         item["out"] = True
-    if getattr(message, "fwd_from", None) is not None:
-        item["forwarded"] = True
+    item.update(_details(message, chat))
     return item
 
 
