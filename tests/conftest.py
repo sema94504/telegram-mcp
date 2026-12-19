@@ -135,6 +135,20 @@ VOICE = document(types.DocumentAttributeAudio(duration=7, voice=True), mime="aud
 PDF = document(types.DocumentAttributeFilename(file_name="report.pdf"), mime="application/pdf", size=2048)
 STICKER = document(types.DocumentAttributeSticker(alt="x", stickerset=types.InputStickerSetEmpty()), mime="image/webp")
 GEO = types.MessageMediaGeo(geo=types.GeoPoint(long=1.0, lat=2.0, access_hash=0))
+NOT_PLAIN_DOCUMENT = (types.DocumentAttributeAudio, types.DocumentAttributeVideo, types.DocumentAttributeSticker)
+
+
+def matches_filter(message: Any, media_filter: Any) -> bool:
+    kind = media_filter if isinstance(media_filter, type) else type(media_filter)
+    media = getattr(message, "media", None)
+    attributes = getattr(getattr(media, "document", None), "attributes", None)
+    if kind is types.InputMessagesFilterPhotos:
+        return isinstance(media, types.MessageMediaPhoto)
+    if kind is types.InputMessagesFilterVoice:
+        return any(isinstance(a, types.DocumentAttributeAudio) and a.voice for a in attributes or [])
+    if kind is types.InputMessagesFilterDocument:
+        return attributes is not None and not any(isinstance(a, NOT_PLAIN_DOCUMENT) for a in attributes)
+    raise AssertionError(f"unsupported filter {kind.__name__}")
 
 
 @dataclass
@@ -219,6 +233,7 @@ class FakeTelegramClient:
         self.hang_peers: set[int] = set()
         self.peer_errors: dict[int, BaseException] = {}
         self.cached: set[int] = set(self.chats)
+        self.filter_from_fails = False
 
     def _record(self, name: str, **kwargs: Any) -> None:
         self.calls.append((name, kwargs))
@@ -304,13 +319,25 @@ class FakeTelegramClient:
         min_id: int = 0,
         search: str | None = None,
         reverse: bool = False,
+        filter: Any = None,
+        from_user: int | str | None = None,
+        offset_date: datetime | None = None,
     ) -> AsyncIterator[Any]:
         peer = None if entity is None else utils.get_peer_id(entity)
-        extra = {"reverse": True} if reverse else {}
+        extra: dict[str, Any] = {"reverse": True} if reverse else {}
+        optional = {"filter": filter, "from_user": from_user, "offset_date": offset_date}
+        extra.update({key: value for key, value in optional.items() if value is not None})
         self._record(
             "iter_messages", peer=peer, limit=limit, offset_id=offset_id, min_id=min_id, search=search, **extra
         )
         await self._enter("iter_messages", peer)
+        if from_user is not None and entity is None:
+            raise AssertionError("from_user in global search")
+        if from_user is not None and isinstance(entity, types.User):
+            raise AssertionError("from_user in private chat")
+        if from_user is not None and filter is not None and self.filter_from_fails:
+            raise errors.RpcCallFailError(request=None)
+        sender = ME.id if from_user == "me" else from_user
         chats = self.chats.values() if peer is None else [self.chats[peer]]
         pool = [m for c in chats for m in c.messages]
         if reverse:
@@ -325,10 +352,21 @@ class FakeTelegramClient:
                 continue
             if search is not None and search.lower() not in (getattr(msg, "message", None) or "").lower():
                 continue
+            if filter is not None and not matches_filter(msg, filter):
+                continue
+            if sender is not None and msg.sender_id != sender:
+                continue
+            if offset_date is not None and not msg.date < offset_date:
+                continue
             if limit is not None and produced >= limit:
                 return
             produced += 1
             yield msg
+
+    async def get_me(self) -> Any:
+        self._record("get_me")
+        await self._enter("get_me")
+        return ME
 
     async def get_entity(self, peer: int) -> Any:
         self._record("get_entity", peer=peer)

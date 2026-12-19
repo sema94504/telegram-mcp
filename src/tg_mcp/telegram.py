@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from telethon import TelegramClient, errors, utils
 from telethon.sessions import StringSession
@@ -29,6 +29,19 @@ REQUEST_TIMEOUT = 30.0
 DIALOG_SCAN_TIMEOUT_FACTOR = 3
 SOFT_DEADLINE_MARGIN = 5.0
 DIALOG_REFRESH_INTERVAL = 60.0
+GLOBAL_SCAN_LIMIT = 1000
+
+MEDIA_FILTERS: dict[str, type] = {
+    "photo": types.InputMessagesFilterPhotos,
+    "video": types.InputMessagesFilterVideo,
+    "photo_video": types.InputMessagesFilterPhotoVideo,
+    "document": types.InputMessagesFilterDocument,
+    "voice": types.InputMessagesFilterVoice,
+    "round": types.InputMessagesFilterRoundVideo,
+    "music": types.InputMessagesFilterMusic,
+    "gif": types.InputMessagesFilterGif,
+    "url": types.InputMessagesFilterUrl,
+}
 
 
 class GatewayError(Exception):
@@ -75,6 +88,12 @@ def describe_rpc_error(exc: errors.RPCError) -> str:
     if type(exc).__module__.endswith("rpcbaseerrors"):
         return str(exc.message)
     return type(exc).__name__
+
+
+def sent_by(message: Any, from_user: int | Literal["me"], self_id: int) -> bool:
+    if from_user == "me" or from_user == self_id:
+        return bool(message.out) or message.sender_id == self_id
+    return message.sender_id == from_user
 
 
 def _dialog_matches(dialog: Any, needle: str) -> bool:
@@ -141,6 +160,7 @@ class TelegramGateway:
         self._sleep = sleep
         self._clock = clock
         self._dialogs_refreshed_at: float | None = None
+        self._self_id: int | None = None
 
     @property
     def allowed_chats(self) -> frozenset[int] | None:
@@ -350,12 +370,59 @@ class TelegramGateway:
             return await self._run("iter_messages", lambda: collect_around(around_id))
         return await self._run("iter_messages", collect)
 
-    async def search(self, query: str, entity: Any | None, limit: int) -> list[Any]:
-        async def collect() -> list[Any]:
-            return [m async for m in self._client.iter_messages(entity, search=query, limit=limit)]
+    async def self_id(self) -> int:
+        if self._self_id is None:
+            me = await self._run("get_me", lambda: self._client.get_me())
+            self._self_id = int(me.id)
+        return self._self_id
 
-        messages = await self._run("search", collect)
-        return [m for m in messages if self.is_allowed(getattr(m, "chat_id", None))]
+    async def search(
+        self,
+        query: str,
+        entity: Any | None,
+        limit: int,
+        *,
+        from_user: int | Literal["me"] | None = None,
+        min_date: datetime | None = None,
+        max_date: datetime | None = None,
+        media_type: str | None = None,
+    ) -> tuple[list[Any], bool]:
+        media = MEDIA_FILTERS[media_type] if media_type else None
+        me = await self.self_id() if from_user is not None else 0
+
+        async def collect(local: bool) -> tuple[list[Any], bool]:
+            result: list[Any] = []
+            scanned = 0
+            async for message in self._client.iter_messages(
+                entity,
+                limit=None if local else limit,
+                search=query or None,
+                filter=media,
+                from_user=None if local else from_user,
+                offset_date=max_date,
+            ):
+                if min_date is not None and message.date is not None and message.date < min_date:
+                    break
+                if local:
+                    if scanned >= GLOBAL_SCAN_LIMIT:
+                        return result, True
+                    scanned += 1
+                    if not sent_by(message, from_user, me):
+                        continue
+                result.append(message)
+                if len(result) >= limit:
+                    break
+            return result, False
+
+        local = from_user is not None and (entity is None or isinstance(entity, types.User))
+        try:
+            found, capped = await self._run("search", lambda: collect(local), scan=local)
+        except errors.RpcCallFailError:
+            if local or from_user is None or media is None:
+                raise
+            logger.warning("telegram op=search: RPC_CALL_FAIL with sender and media filter, filtering sender locally")
+            found, capped = await self._run("search", lambda: collect(True), scan=True)
+        return [m for m in found if self.is_allowed(getattr(m, "chat_id", None))], capped
 
     async def unread_dialogs(self) -> list[Any]:
         async def collect() -> list[Any]:

@@ -2,7 +2,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -24,6 +24,7 @@ from tg_mcp.limits import (
 )
 from tg_mcp.serializers import chat_ref, dialog_to_dict, message_to_dict, person_ref, shrink_message, truncate
 from tg_mcp.telegram import (
+    GLOBAL_SCAN_LIMIT,
     ChatNotFound,
     GatewayError,
     RateLimited,
@@ -45,21 +46,45 @@ INSTRUCTIONS = (
 
 CHAT_ID_HELP = "id чата из list_dialogs: пользователь > 0, группа < 0, канал или супергруппа -100..."
 AROUND_HELP = "Вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since"
+SENDER_HELP = 'Только сообщения отправителя: "me" - свои, или id пользователя (sender.id)'
+MEDIA_HELP = "Только сообщения с вложением этого типа: round - видеосообщения (кружки), url - со ссылками"
+SENDER_ERROR = 'from_user: ожидается "me" или id пользователя (целое число больше 0)'
+SCAN_NOTE = (
+    f"просмотрено {GLOBAL_SCAN_LIMIT} сообщений с фильтром отправителя на стороне сервера tg-mcp; "
+    "уточните chat_id, даты или query"
+)
 EPOCH = datetime.min.replace(tzinfo=UTC)
 
 Payload = tuple[dict[str, Any], int]
 
 INTERRUPTIONS = (RateLimited, RequestTimeout, TelegramUnavailable, TimeoutError)
 
+MediaType = Literal["photo", "video", "photo_video", "document", "voice", "round", "music", "gif", "url"]
 
-def parse_since(value: str | None) -> datetime | None:
+
+def parse_since(value: str | None, name: str = "since") -> datetime | None:
     if value is None or not value.strip():
         return None
     try:
         parsed = datetime.fromisoformat(value.strip())
     except ValueError:
-        raise ToolError("since: ожидается дата ISO 8601, например 2026-12-01 или 2026-12-01T10:00:00+03:00") from None
+        raise ToolError(f"{name}: ожидается дата ISO 8601, например 2026-12-01 или 2026-12-01T10:00:00+03:00") from None
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def parse_sender(value: int | str | None) -> int | Literal["me"] | None:
+    if isinstance(value, str):
+        text = value.strip()
+        if text == "me":
+            return "me"
+        if not text:
+            return None
+        if not text.isdecimal():
+            raise ToolError(SENDER_ERROR)
+        value = int(text)
+    if value is not None and value <= 0:
+        raise ToolError(SENDER_ERROR)
+    return value
 
 
 def _outward(count: int, pivot: int) -> list[int]:
@@ -240,26 +265,46 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
         return await run("get_messages", fields, impl)
 
     async def search_messages(
-        query: Annotated[str, Field(description="Текст для поиска")],
+        query: Annotated[
+            str | None, Field(description="Текст для поиска; можно не указывать, если задан хотя бы один фильтр")
+        ] = None,
         chat_id: Annotated[int | None, Field(description=f"Искать только в этом чате. {CHAT_ID_HELP}")] = None,
         limit: Annotated[int, Field(description=f"Сколько сообщений вернуть, 1..{MAX_LIMIT}")] = 50,
+        from_user: Annotated[int | str | None, Field(description=SENDER_HELP)] = None,
+        min_date: Annotated[
+            str | None, Field(description="Не раньше этой даты (включительно), ISO 8601, как since у get_messages")
+        ] = None,
+        max_date: Annotated[str | None, Field(description="Раньше этой даты (не включая её), ISO 8601")] = None,
+        media_type: Annotated[MediaType | None, Field(description=MEDIA_HELP)] = None,
     ) -> str:
         effective = clamp(limit)
-        text = query.strip()
+        text = (query or "").strip()
 
         async def impl() -> Payload:
-            if not text:
-                raise ToolError("query не должен быть пустым")
             if len(text) > MAX_QUERY_CHARS:
                 raise ToolError(f"query длиннее {MAX_QUERY_CHARS} символов")
+            sender = parse_sender(from_user)
+            since = parse_since(min_date, "min_date")
+            until = parse_since(max_date, "max_date")
+            if not text and sender is None and since is None and until is None and media_type is None:
+                raise ToolError("query пуст: нужен текст запроса или хотя бы один фильтр")
+            if not text and chat_id is None and gateway.allowed_chats is None and media_type is None:
+                raise ToolError("без query укажите chat_id или media_type")
+            filters: dict[str, Any] = {
+                "from_user": sender,
+                "min_date": since,
+                "max_date": until,
+                "media_type": media_type,
+            }
             payload: dict[str, Any] = {}
             chat_entity = None
+            capped = False
             if chat_id is not None:
                 chat_entity = await gateway.resolve(chat_id)
-                messages = await gateway.search(text, chat_entity, effective)
+                messages, capped = await gateway.search(text, chat_entity, effective, **filters)
                 payload.update(scope="chat", chat=chat_ref(chat_entity))
             elif gateway.allowed_chats is None:
-                messages = await gateway.search(text, None, effective)
+                messages, capped = await gateway.search(text, None, effective, **filters)
                 payload["scope"] = "global"
             else:
                 messages, missing = [], []
@@ -271,7 +316,9 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                     try:
                         async with gateway.soft_deadline():
                             entity = await gateway.resolve(allowed_id)
-                            messages.extend(await gateway.search(text, entity, effective))
+                            found, chat_capped = await gateway.search(text, entity, effective, **filters)
+                            messages.extend(found)
+                            capped = capped or chat_capped
                     except ChatNotFound:
                         missing.append(allowed_id)
                     except INTERRUPTIONS as exc:
@@ -289,14 +336,24 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                     payload["not_searched_chat_ids"] = not_searched
                 if failed:
                     payload["chat_errors"] = failed
+            if capped:
+                payload["scan_note"] = SCAN_NOTE
             with_chat = chat_id is None
             budget = Budget(max_response, reserve=ENVELOPE_RESERVE + len(to_json(payload)))
             items = budget.fit([message_to_dict(m, max_text, with_chat=with_chat, chat=chat_entity) for m in messages])
-            truncated = budget.exhausted or "not_searched_chat_ids" in payload
+            truncated = budget.exhausted or capped or "not_searched_chat_ids" in payload
             payload.update(messages=items, count=len(items), truncated=truncated)
             return payload, len(items)
 
-        fields = {"chat_id": chat_id, "limit": effective, "query_len": len(text)}
+        fields = {
+            "chat_id": chat_id,
+            "limit": effective,
+            "query_len": len(text),
+            "from_user": bool(from_user),
+            "media_type": media_type,
+            "min_date": bool(min_date),
+            "max_date": bool(max_date),
+        }
         return await run("search_messages", fields, impl)
 
     async def get_unread(
@@ -401,7 +458,10 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
         (
             search_messages,
             "Поиск сообщений",
-            "Поиск сообщений по тексту: глобально по всем чатам или в одном чате (chat_id).",
+            "Поиск сообщений глобально по всем чатам или в одном чате (chat_id): по тексту query и фильтрам "
+            'from_user ("me" - свои сообщения), min_date (включительно), max_date (не включая), media_type. '
+            "query можно не указывать, если задан фильтр; глобально без query - только с media_type. "
+            'Пример: все мои сообщения в чате - chat_id и from_user="me".',
         ),
         (
             get_unread,

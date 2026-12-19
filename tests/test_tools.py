@@ -17,12 +17,18 @@ from conftest import (
 )
 from mcp.server.mcpserver.exceptions import ToolError
 from telethon import errors
+from telethon.tl import types
 
 from tg_mcp.limits import encode_cursor
+from tg_mcp.telegram import MEDIA_FILTERS
 
 
 def ids(data: dict) -> list[int]:
     return [d["id"] for d in data["dialogs"]]
+
+
+def message_ids(data: dict) -> list[int]:
+    return [m["id"] for m in data["messages"]]
 
 
 async def test_list_dialogs_fields(harness: Harness) -> None:
@@ -240,6 +246,83 @@ async def test_search_validates_query(harness: Harness) -> None:
         await harness.call("search_messages", query="   ")
     with pytest.raises(ToolError, match="длиннее"):
         await harness.call("search_messages", query="x" * 300)
+
+
+async def test_search_my_messages_in_chat_without_query(harness: Harness) -> None:
+    assert message_ids(await harness.call("search_messages", chat_id=ALICE_ID, from_user="me")) == [2]
+
+
+async def test_search_by_media_type(harness: Harness) -> None:
+    assert message_ids(await harness.call("search_messages", chat_id=DEV_ID, media_type="voice")) == [102]
+
+
+async def test_search_date_range_is_inclusive_from_and_exclusive_to(harness: Harness) -> None:
+    data = await harness.call(
+        "search_messages", chat_id=DEV_ID, min_date="2026-12-01T12:11:00+00:00", max_date="2026-12-01T12:13:00+00:00"
+    )
+    assert message_ids(data) == [103, 102]
+
+
+async def test_search_requires_query_or_filter(harness: Harness) -> None:
+    with pytest.raises(ToolError, match="query"):
+        await harness.call("search_messages")
+    with pytest.raises(ToolError, match="chat_id"):
+        await harness.call("search_messages", from_user="me")
+    with pytest.raises(ToolError, match="from_user"):
+        await harness.call("search_messages", query="x", from_user="alice")
+
+
+async def test_global_search_filters_sender_locally(harness: Harness) -> None:
+    data = await harness.call("search_messages", query="deploy", from_user=10)
+    assert message_ids(data) == [101]
+    assert data["truncated"] is False
+
+
+async def test_global_search_from_user_reports_scan_cap(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tg_mcp.telegram.GLOBAL_SCAN_LIMIT", 1)
+    data = await harness.call("search_messages", query="deploy", from_user=10)
+    assert data["messages"] == []
+    assert data["truncated"] is True
+    assert "scan_note" in data
+
+
+async def test_search_me_in_private_chat_walks_history_without_search_request(harness: Harness) -> None:
+    assert message_ids(await harness.call("search_messages", chat_id=ALICE_ID, from_user="me")) == [2]
+    kwargs = [kw for name, kw in harness.client.calls if name == "iter_messages"][-1]
+    assert kwargs.get("search") is None
+    assert "from_user" not in kwargs and "filter" not in kwargs
+
+
+async def test_search_me_finds_outgoing_private_message_without_from_id() -> None:
+    bare = make_message(ALICE, 2, "мой", out=True, minutes=2)
+    chat = FakeChat(ALICE, [make_message(ALICE, 1, "её", sender=ALICE, minutes=1), bare])
+    h = make_harness(FakeTelegramClient([chat]))
+    assert bare.sender_id is None
+    assert message_ids(await h.call("search_messages", chat_id=ALICE_ID, from_user="me")) == [2]
+    assert message_ids(await h.call("search_messages", chat_id=ALICE_ID, from_user="me", query="мой")) == [2]
+    assert message_ids(await h.call("search_messages", chat_id=ALICE_ID, from_user=10)) == [1]
+
+
+async def test_private_chat_sender_scan_reports_cap(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tg_mcp.telegram.GLOBAL_SCAN_LIMIT", 1)
+    data = await harness.call("search_messages", chat_id=ALICE_ID, from_user="me")
+    assert data["messages"] == []
+    assert data["truncated"] is True
+    assert "scan_note" in data
+
+
+async def test_sender_with_media_filter_falls_back_to_local_filter_on_rpc_call_fail(harness: Harness) -> None:
+    harness.client.filter_from_fails = True
+    voice = {"chat_id": DEV_ID, "media_type": "voice"}
+    assert message_ids(await harness.call("search_messages", **voice, from_user=11)) == [102]
+    assert message_ids(await harness.call("search_messages", **voice, from_user=10)) == []
+    searches = [kw for name, kw in harness.client.calls if name == "iter_messages"]
+    assert ["from_user" in kw for kw in searches] == [True, False, True, False]
+
+
+def test_media_filters_cover_design_list() -> None:
+    assert set(MEDIA_FILTERS) == {"photo", "video", "photo_video", "document", "voice", "round", "music", "gif", "url"}
+    assert MEDIA_FILTERS["round"] is types.InputMessagesFilterRoundVideo
 
 
 async def test_get_unread_returns_only_unread(harness: Harness) -> None:

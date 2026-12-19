@@ -62,6 +62,13 @@ async def test_search_without_chat_searches_each_allowed_chat_not_globally(limit
     assert None not in searched
 
 
+async def test_search_filters_apply_to_each_allowed_chat() -> None:
+    harness = make_harness(ALLOWED_CHATS=f"{ALICE_ID},{DEV_ID}")
+    data = await harness.call("search_messages", from_user="me")
+    assert data["scope"] == "allowed_chats"
+    assert [m["id"] for m in data["messages"]] == [2]
+
+
 async def test_search_reports_allowed_chats_that_are_not_found() -> None:
     harness = make_harness(ALLOWED_CHATS=f"{DEV_ID},777")
     data = await harness.call("search_messages", query="deploy")
