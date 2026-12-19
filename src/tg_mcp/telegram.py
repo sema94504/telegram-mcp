@@ -575,8 +575,12 @@ class TelegramGateway:
             result = await self._run("get_discussion_message", lambda: self._client(request))
         except errors.MsgIdInvalidError:
             raise NoDiscussion(thread_id) from None
+        if not result.messages:
+            raise NoDiscussion(thread_id)
         root = min(result.messages, key=lambda m: m.id)
-        group = next(c for c in result.chats if c.id == root.peer_id.channel_id)
+        group = next((c for c in result.chats if c.id == root.peer_id.channel_id), None)
+        if group is None:
+            raise NoDiscussion(thread_id)
         group_id = utils.get_peer_id(group)
         if not self.is_allowed(group_id):
             raise DiscussionNotAllowed(group_id)

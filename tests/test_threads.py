@@ -1,15 +1,18 @@
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from conftest import (
     ALICE,
     ALICE_ID,
+    BLOG,
     BLOG_ID,
     BOT,
     DEV_ID,
     FORUM,
     FORUM_ID,
+    GROUP,
     GROUP_ID,
     VOICE,
     FakeTelegramClient,
@@ -234,3 +237,18 @@ async def test_post_without_discussion_is_a_clear_error(blog: Harness) -> None:
 async def test_search_in_comments(blog: Harness) -> None:
     data = await blog.call("search_messages", query="второй", chat_id=BLOG_ID, thread_id=801)
     assert ([m["id"] for m in data["messages"]], data["chat"]["id"]) == ([903], GROUP_ID)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        SimpleNamespace(messages=[], chats=[GROUP]),
+        SimpleNamespace(messages=[make_message(GROUP, 901, "пост", sender=BLOG)], chats=[BLOG]),
+    ],
+    ids=["no_messages", "no_matching_chat"],
+)
+async def test_incomplete_discussion_answer_is_a_clear_error(blog: Harness, answer: Any) -> None:
+    blog.client._discussion = lambda request: answer
+    with pytest.raises(ToolError, match="У поста 801 нет обсуждения"):
+        await blog.call("get_messages", chat_id=BLOG_ID, thread_id=801)
+    assert "iter_messages" not in blog.client.call_names()
