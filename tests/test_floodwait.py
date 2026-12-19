@@ -191,6 +191,29 @@ async def test_lost_connection_is_reported_as_telegram_unavailable(
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
+@pytest.mark.parametrize("op", ["get_entity", "iter_messages"])
+async def test_telegram_server_failure_is_retryable_not_internal_or_not_found(
+    op: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    harness = make_harness()
+    harness.client.op_errors[op] = ValueError("Request was unsuccessful 5 time(s)")
+    with caplog.at_level(logging.WARNING, logger="tg_mcp"), pytest.raises(ToolError) as caught:
+        await harness.call("get_messages", chat_id=ALICE_ID)
+    assert str(caught.value).removeprefix("Error executing tool get_messages: ") == (
+        "Сбой на стороне Telegram: запрос не выполнен, повторите позже"
+    )
+    assert "get_dialogs" not in harness.client.call_names()
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+
+
+async def test_get_unread_returns_partial_result_when_telegram_server_fails() -> None:
+    harness = make_harness()
+    harness.client.peer_errors[DEV_ID] = ValueError("Request was unsuccessful 5 time(s)")
+    data = await harness.call("get_unread")
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID]
+    assert "Сбой на стороне Telegram" in data["interrupted"]
+
+
 async def test_get_unread_returns_partial_result_when_connection_is_lost() -> None:
     harness = make_harness()
     harness.client.peer_errors[DEV_ID] = ConnectionError("Connection to Telegram failed 3 time(s)")

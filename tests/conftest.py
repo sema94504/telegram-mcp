@@ -373,6 +373,7 @@ class FakeTelegramClient:
         self.op_errors: dict[str, BaseException] = {}
         self.cached: set[int] = set(self.chats)
         self.filter_from_fails = False
+        self.filter_from_error: BaseException = errors.RpcCallFailError(request=None)
         self.requests: list[Any] = []
         self.drafts: dict[int, tuple[str, list[Any], int | None]] = {}
         self.undeletable: set[int] = set()
@@ -491,7 +492,7 @@ class FakeTelegramClient:
         if isinstance(from_user, int) and from_user not in self.cached | {ME.id}:
             raise ValueError(f"Could not find the input entity for PeerUser(user_id={from_user})")
         if from_user is not None and filter is not None and self.filter_from_fails:
-            raise errors.RpcCallFailError(request=None)
+            raise self.filter_from_error
         sender = ME.id if from_user == "me" else from_user
         chats = self.chats.values() if peer is None else [self.chats[peer]]
         pool = [m for c in chats for m in c.messages]
@@ -650,7 +651,7 @@ class FakeTelegramClient:
             sender = None
         media = None if isinstance(request.filter, types.InputMessagesFilterEmpty) else request.filter
         if sender is not None and media is not None and self.filter_from_fails:
-            raise errors.RpcCallFailError(request=None)
+            raise self.filter_from_error
         found = []
         for msg in sorted(chat.messages, key=lambda m: (m.date, m.id), reverse=True):
             if request.top_msg_id is not None and not in_thread(msg, request.top_msg_id):

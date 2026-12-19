@@ -226,11 +226,17 @@ async def test_search_inside_topic_filters_unknown_sender_locally(monkeypatch: p
     assert harness.client.forbidden_calls() == []
 
 
-async def test_search_inside_topic_with_sender_and_media_falls_back_on_rpc_call_fail() -> None:
+@pytest.mark.parametrize(
+    "error",
+    [errors.RpcCallFailError(request=None), ValueError("Request was unsuccessful 5 time(s)")],
+    ids=["rpc_call_fail", "telethon_retries_exhausted"],
+)
+async def test_search_inside_topic_with_sender_and_media_falls_back_on_rpc_call_fail(error: Exception) -> None:
     chat = forum_chat()
     chat.messages.append(make_message(FORUM, 505, "", sender=BOT, minutes=7, media=VOICE, reply_to=topic_header(501)))
     harness = make_harness(FakeTelegramClient([*default_chats(), chat]))
     harness.client.filter_from_fails = True
+    harness.client.filter_from_error = error
     data = await harness.call("search_messages", chat_id=FORUM_ID, thread_id=501, media_type="voice", from_user=11)
     assert message_ids(data) == [505]
     assert harness.client.call_names().count("SearchRequest") == 2

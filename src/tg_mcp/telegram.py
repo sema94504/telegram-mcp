@@ -82,8 +82,17 @@ class RateLimited(GatewayError):
 
 
 class TelegramUnavailable(GatewayError):
+    reason = "Связь с Telegram прервалась"
+
+    def __init__(self, message: str = "Нет связи с Telegram, повторите позже") -> None:
+        super().__init__(message)
+
+
+class TelegramServerError(TelegramUnavailable):
+    reason = "Сбой на стороне Telegram"
+
     def __init__(self) -> None:
-        super().__init__("Нет связи с Telegram, повторите позже")
+        super().__init__(f"{self.reason}: запрос не выполнен, повторите позже")
 
 
 class RequestTimeout(GatewayError):
@@ -401,6 +410,11 @@ class TelegramGateway:
         except (OSError, errors.AuthKeyNotFound) as exc:
             logger.warning("telegram op=%s: connection lost (%s)", op, type(exc).__name__)
             raise TelegramUnavailable() from None
+        except ValueError as exc:
+            if not str(exc).startswith("Request was unsuccessful"):
+                raise
+            logger.warning("telegram op=%s: telegram server error, retries exhausted", op)
+            raise TelegramServerError() from None
 
     async def _run(
         self, op: str, factory: Callable[[], Awaitable[T]], *, scan: bool = False, timeout: float | None = None
@@ -574,10 +588,10 @@ class TelegramGateway:
             sent = await self._run("send_message", request)
         except RequestTimeout as exc:
             raise SendUnconfirmed(f"Telegram не ответил за {exc.seconds:g} с") from None
-        except TelegramUnavailable:
+        except TelegramUnavailable as exc:
             if not budget.send_issued:
                 raise
-            raise SendUnconfirmed("Связь с Telegram прервалась") from None
+            raise SendUnconfirmed(exc.reason) from None
         except SessionInvalid:
             if not budget.send_issued:
                 raise
@@ -692,8 +706,8 @@ class TelegramGateway:
         local = from_user is not None and (entity is None or isinstance(entity, types.User))
         try:
             found, capped = await self._run("search", lambda: collect(local), scan=local)
-        except (errors.RpcCallFailError, ValueError) as exc:
-            rpc_fail = isinstance(exc, errors.RpcCallFailError)
+        except (errors.RpcCallFailError, TelegramServerError, ValueError) as exc:
+            rpc_fail = isinstance(exc, (errors.RpcCallFailError, TelegramServerError))
             if local or from_user is None or (rpc_fail and media is None):
                 raise
             reason = "RPC_CALL_FAIL with sender and media filter" if rpc_fail else "sender not resolved"
@@ -755,7 +769,7 @@ class TelegramGateway:
         page = min(limit, THREAD_SEARCH_LIMIT)
         try:
             fetched = await self._run("search", lambda: first_page(page))
-        except errors.RpcCallFailError:
+        except (errors.RpcCallFailError, TelegramServerError):
             if from_user is None or media is None:
                 raise
             reason = "RPC_CALL_FAIL with sender and media filter"

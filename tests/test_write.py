@@ -186,8 +186,9 @@ async def send_error(harness: Harness) -> str:
         ({"tool_timeout": 0.05}, None, "Вызов не уложился в TOOL_TIMEOUT=0.05 с"),
         ({}, ConnectionError(), "Связь с Telegram прервалась"),
         ({}, errors.AuthKeyNotFound(), "Связь с Telegram прервалась"),
+        ({}, ValueError("Request was unsuccessful 5 time(s)"), "Сбой на стороне Telegram"),
     ],
-    ids=["request_timeout", "tool_deadline", "connection_lost", "auth_key_not_found"],
+    ids=["request_timeout", "tool_deadline", "connection_lost", "auth_key_not_found", "telegram_server_error"],
 )
 async def test_send_failure_after_request_says_it_may_have_gone(
     timeouts: dict[str, float], error: Exception | None, reason: str
