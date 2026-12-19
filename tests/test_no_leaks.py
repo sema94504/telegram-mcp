@@ -1,5 +1,6 @@
 import io
 import logging
+import struct
 from collections.abc import Iterator
 
 import pytest
@@ -26,8 +27,9 @@ from conftest import (
     rpc,
 )
 from mcp.server.mcpserver.exceptions import ToolError
-from telethon import errors
-from telethon.tl import types
+from telethon import TelegramClient, errors
+from telethon.sessions import StringSession
+from telethon.tl import functions, types
 
 from tg_mcp.logging_setup import QUIET_LOGGERS, RedactingFormatter, setup_logging
 
@@ -71,6 +73,20 @@ def restore_logging() -> Iterator[None]:
 @pytest.fixture
 def debug_logging(restore_logging: None) -> None:
     setup_logging("DEBUG", make_settings().secrets())
+
+
+@pytest.fixture
+def log_output(restore_logging: None) -> io.StringIO:
+    setup_logging("INFO", make_settings().secrets())
+    stream = io.StringIO()
+    handler = logging.getLogger().handlers[0]
+    assert isinstance(handler, logging.StreamHandler)
+    handler.setStream(stream)
+    return stream
+
+
+def sent_request() -> functions.messages.SendMessageRequest:
+    return functions.messages.SendMessageRequest(peer=types.InputPeerSelf(), message=SENT_TEXT, random_id=7)
 
 
 def assert_clean(text: str) -> None:
@@ -208,6 +224,38 @@ async def test_http_requests_do_not_log_secret_path_or_texts(
         await http.post(f"/mcp/{SECRET}x", headers=MCP_HEADERS, json=INITIALIZE)
     assert "tool=search_messages" in caplog.text
     assert_clean(caplog.text)
+
+
+async def test_telethon_missing_message_mapping_warning_hides_sent_text(log_output: io.StringIO) -> None:
+    client = TelegramClient(StringSession(), 12345, API_HASH, receive_updates=False)
+    echoed = types.Message(id=5, peer_id=types.PeerUser(1), date=None, message=SENT_TEXT)
+    updates = types.Updates(
+        updates=[types.UpdateNewMessage(message=echoed, pts=1, pts_count=1)], users=[], chats=[], date=None, seq=0
+    )
+    assert client._get_response_message(sent_request(), updates, types.InputPeerSelf()) is None
+    output = log_output.getvalue()
+    assert "telethon.client.messageparse" in output
+    assert "Request SendMessageRequest had missing message mapping Updates" in output
+    assert_clean(output)
+
+
+def test_telethon_error_with_request_hides_its_content(log_output: io.StringIO) -> None:
+    logging.getLogger("telethon.network.mtprotosender").error(
+        "Request caused struct.error: %s: %s", struct.error("bad"), sent_request()
+    )
+    output = log_output.getvalue()
+    assert "ERROR telethon.network.mtprotosender: Request caused struct.error: bad: SendMessageRequest" in output
+    assert_clean(output)
+
+
+def test_telethon_objects_as_message_or_inside_containers_are_named(log_output: io.StringIO) -> None:
+    log = logging.getLogger("telethon")
+    log.warning(sent_request())
+    log.warning("batch %r", [sent_request(), sent_request()])
+    log.warning("%(request)s", {"request": sent_request()})
+    output = log_output.getvalue()
+    assert output.count("SendMessageRequest") == 4
+    assert_clean(output)
 
 
 def test_redacting_formatter_masks_secrets_in_foreign_log_lines() -> None:
