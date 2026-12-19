@@ -289,7 +289,13 @@ class TelegramGateway:
         return await self._run("iter_dialogs", collect, scan=True)
 
     async def history(
-        self, entity: Any, limit: int, *, offset_id: int | None = None, since: datetime | None = None
+        self,
+        entity: Any,
+        limit: int,
+        *,
+        offset_id: int | None = None,
+        since: datetime | None = None,
+        around_id: int | None = None,
     ) -> tuple[list[Any], bool]:
         async def collect() -> tuple[list[Any], bool]:
             result: list[Any] = []
@@ -301,6 +307,20 @@ class TelegramGateway:
                 result.append(message)
             return result, False
 
+        async def collect_around(anchor: int) -> tuple[list[Any], bool]:
+            newer_limit = limit // 2
+            older_limit = limit - newer_limit
+            newer: list[Any] = []
+            if newer_limit:
+                newer = [
+                    m
+                    async for m in self._client.iter_messages(entity, limit=newer_limit, offset_id=anchor, reverse=True)
+                ]
+            older = [m async for m in self._client.iter_messages(entity, limit=older_limit + 1, offset_id=anchor + 1)]
+            return newer[::-1] + older[:older_limit], len(older) > older_limit
+
+        if around_id is not None:
+            return await self._run("iter_messages", lambda: collect_around(around_id))
         return await self._run("iter_messages", collect)
 
     async def search(self, query: str, entity: Any | None, limit: int) -> list[Any]:

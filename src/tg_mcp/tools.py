@@ -34,6 +34,7 @@ INSTRUCTIONS = (
 )
 
 CHAT_ID_HELP = "id чата из list_dialogs: пользователь > 0, группа < 0, канал или супергруппа -100..."
+AROUND_HELP = "Вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since"
 EPOCH = datetime.min.replace(tzinfo=UTC)
 
 Payload = tuple[dict[str, Any], int]
@@ -140,6 +141,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
         since: Annotated[
             str | None, Field(description="Не старше этой даты, ISO 8601 (2026-12-01 или 2026-12-01T10:00:00+03:00)")
         ] = None,
+        around_id: Annotated[int | None, Field(description=AROUND_HELP)] = None,
     ) -> str:
         effective = clamp(limit)
 
@@ -147,10 +149,19 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             since_dt = parse_since(since)
             if offset_id is not None and offset_id < 0:
                 raise ToolError("offset_id должен быть положительным id сообщения")
+            if around_id is not None and around_id < 1:
+                raise ToolError("around_id должен быть положительным id сообщения")
+            if around_id is not None and (offset_id is not None or since_dt is not None):
+                raise ToolError("around_id нельзя сочетать с offset_id и since")
             entity = await gateway.resolve(chat_id)
-            messages, has_more = await gateway.history(entity, effective, offset_id=offset_id, since=since_dt)
+            messages, has_more = await gateway.history(
+                entity, effective, offset_id=offset_id, since=since_dt, around_id=around_id
+            )
             budget = Budget(max_response)
             converted = [message_to_dict(m, max_text, chat=entity) for m in messages]
+            for item in converted:
+                if item["id"] == around_id:
+                    item["around"] = True
             items = budget.fit(converted)
             if converted and not items:
                 items = [shrink_message(converted[0], budget.remaining)]
@@ -164,9 +175,18 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 "next_offset_id": items[-1]["id"] if more else None,
                 "truncated": truncated,
             }
+            if around_id is not None:
+                payload["around_id"] = around_id
+                payload["around_found"] = any(m.id == around_id for m in messages)
             return payload, len(items)
 
-        fields = {"chat_id": chat_id, "limit": effective, "offset_id": offset_id, "since": bool(since)}
+        fields = {
+            "chat_id": chat_id,
+            "limit": effective,
+            "offset_id": offset_id,
+            "since": bool(since),
+            "around_id": around_id,
+        }
         return await run("get_messages", fields, impl)
 
     async def search_messages(
@@ -324,7 +344,8 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             get_messages,
             "Сообщения чата",
             "Сообщения чата от новых к старым: id, дата, автор, текст, reply_to, тип медиа (файлы не скачиваются). "
-            "Пагинация: передай offset_id=next_offset_id из прошлого ответа. since ограничивает дату снизу.",
+            "Пагинация: передай offset_id=next_offset_id из прошлого ответа. since ограничивает дату снизу. "
+            "around_id: вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since.",
         ),
         (
             search_messages,

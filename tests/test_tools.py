@@ -115,6 +115,52 @@ async def test_get_messages_rejects_bad_since(harness: Harness) -> None:
         await harness.call("get_messages", chat_id=ALICE_ID, since="вчера")
 
 
+async def test_get_messages_around_id_returns_neighbours_and_marks_anchor(harness: Harness) -> None:
+    data = await harness.call("get_messages", chat_id=ALICE_ID, around_id=3, limit=3)
+    assert [m["id"] for m in data["messages"]] == [4, 3, 2]
+    assert [m["id"] for m in data["messages"] if m.get("around")] == [3]
+    assert data["around_found"] is True
+    assert (data["has_more"], data["next_offset_id"]) == (True, 2)
+
+
+async def test_get_messages_around_missing_message_returns_neighbours() -> None:
+    chat = FakeChat(ALICE, [make_message(ALICE, i, f"m{i}", sender=ALICE, minutes=i) for i in (1, 2, 4, 5)])
+    data = await make_harness(FakeTelegramClient([chat])).call("get_messages", chat_id=ALICE_ID, around_id=3, limit=4)
+    assert [m["id"] for m in data["messages"]] == [5, 4, 2, 1]
+    assert data["around_found"] is False
+    assert data["has_more"] is False
+
+
+@pytest.mark.parametrize("extra", [{"offset_id": 5}, {"since": "2026-12-01"}])
+async def test_get_messages_around_id_excludes_other_positioning(harness: Harness, extra: dict) -> None:
+    with pytest.raises(ToolError, match="around_id"):
+        await harness.call("get_messages", chat_id=ALICE_ID, around_id=3, **extra)
+
+
+async def test_get_messages_around_id_requests_both_directions_in_one_call(harness: Harness) -> None:
+    data = await harness.call("get_messages", chat_id=ALICE_ID, around_id=3, limit=3)
+    assert data["around_id"] == 3
+    history = [kw for name, kw in harness.client.calls if name == "iter_messages"]
+    assert history == [
+        {"peer": ALICE_ID, "limit": 1, "offset_id": 3, "min_id": 0, "search": None, "reverse": True},
+        {"peer": ALICE_ID, "limit": 3, "offset_id": 4, "min_id": 0, "search": None},
+    ]
+    assert harness.client.forbidden_calls() == []
+
+
+async def test_get_messages_around_id_with_limit_one_returns_only_anchor(harness: Harness) -> None:
+    data = await harness.call("get_messages", chat_id=ALICE_ID, around_id=3, limit=1)
+    assert [(m["id"], m.get("around")) for m in data["messages"]] == [(3, True)]
+    history = [kw for name, kw in harness.client.calls if name == "iter_messages"]
+    assert history == [{"peer": ALICE_ID, "limit": 2, "offset_id": 4, "min_id": 0, "search": None}]
+
+
+async def test_get_messages_rejects_non_positive_around_id(harness: Harness) -> None:
+    with pytest.raises(ToolError, match="around_id"):
+        await harness.call("get_messages", chat_id=ALICE_ID, around_id=0)
+    assert "iter_messages" not in harness.client.call_names()
+
+
 async def test_search_global(harness: Harness) -> None:
     data = await harness.call("search_messages", query="deploy")
     assert data["scope"] == "global"

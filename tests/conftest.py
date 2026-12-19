@@ -303,16 +303,23 @@ class FakeTelegramClient:
         offset_id: int = 0,
         min_id: int = 0,
         search: str | None = None,
+        reverse: bool = False,
     ) -> AsyncIterator[Any]:
         peer = None if entity is None else utils.get_peer_id(entity)
-        self._record("iter_messages", peer=peer, limit=limit, offset_id=offset_id, min_id=min_id, search=search)
+        extra = {"reverse": True} if reverse else {}
+        self._record(
+            "iter_messages", peer=peer, limit=limit, offset_id=offset_id, min_id=min_id, search=search, **extra
+        )
         await self._enter("iter_messages", peer)
         chats = self.chats.values() if peer is None else [self.chats[peer]]
         pool = [m for c in chats for m in c.messages]
-        pool.sort(key=lambda m: (m.date, m.id), reverse=True)
+        if reverse:
+            pool.sort(key=lambda m: m.id)
+        else:
+            pool.sort(key=lambda m: (m.date, m.id), reverse=True)
         produced = 0
         for msg in pool:
-            if offset_id and msg.id >= offset_id:
+            if offset_id and (msg.id <= offset_id if reverse else msg.id >= offset_id):
                 continue
             if min_id and msg.id <= min_id:
                 continue
