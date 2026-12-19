@@ -1,4 +1,5 @@
 import asyncio
+import functools
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import Image, MCPServer
@@ -12,6 +13,7 @@ from tg_mcp.media import (
     PDF_MAX_PAGES,
     PdfError,
     PdfLimitError,
+    PdfText,
     PdfTimeout,
     cut_to_json_chars,
     decode_text,
@@ -31,6 +33,9 @@ UNSUPPORTED = "Тип медиа {kind} не поддерживается: до�
 PDF_ERROR = "Не удалось прочитать PDF: файл повреждён или защищён паролем"
 NO_TEXT_LAYER = "в PDF нет текстового слоя (скан): текст извлечь нельзя"
 PDF_TOO_HEAVY = "PDF не удалось разобрать: превышен предел памяти или процессора для разбора"
+PDF_BUSY = "Другой PDF ещё разбирается, повторите позже"
+PDF_CONCURRENCY = 1
+PDF_SLOTS = asyncio.Semaphore(PDF_CONCURRENCY)
 
 Fetched = tuple[bytes, str, dict[str, Any]]
 
@@ -40,6 +45,12 @@ def _image_size(document: types.Document) -> dict[str, Any]:
         if isinstance(attr, types.DocumentAttributeImageSize):
             return {"width": attr.w, "height": attr.h}
     return {"width": None, "height": None}
+
+
+def _release_pdf_slot(slots: asyncio.Semaphore, job: asyncio.Future[PdfText]) -> None:
+    slots.release()
+    if not job.cancelled():
+        job.exception()
 
 
 def _file_type(document: types.Document, file_name: str | None) -> str | None:
@@ -103,11 +114,22 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             answer["text_length"] = len(full)
         return answer
 
-    async def pdf_file(meta: dict[str, Any], data: bytes, fields: dict[str, Any]) -> dict[str, Any]:
+    async def parse_pdf(data: bytes, max_chars: int) -> PdfText:
+        slots = PDF_SLOTS
         deadline = gateway.soft_deadline().when()
-        time_left = None if deadline is None else deadline - asyncio.get_running_loop().time()
         try:
-            pdf = await asyncio.to_thread(read_pdf, data, text_room(meta), time_left)
+            async with asyncio.timeout_at(deadline):
+                await slots.acquire()
+        except TimeoutError:
+            raise ToolError(PDF_BUSY) from None
+        time_left = None if deadline is None else deadline - asyncio.get_running_loop().time()
+        job = asyncio.ensure_future(asyncio.to_thread(read_pdf, data, max_chars, time_left))
+        job.add_done_callback(functools.partial(_release_pdf_slot, slots))
+        return await asyncio.shield(job)
+
+    async def pdf_file(meta: dict[str, Any], data: bytes, fields: dict[str, Any]) -> dict[str, Any]:
+        try:
+            pdf = await parse_pdf(data, text_room(meta))
         except PdfTimeout as exc:
             raise ToolError(f"PDF не удалось разобрать за {exc.seconds:.3g} с: файл слишком сложный") from None
         except PdfLimitError:

@@ -1,8 +1,11 @@
+import asyncio
 import base64
 import io
 import json
 import logging
 import multiprocessing
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -28,6 +31,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pypdf import PdfReader, PdfWriter
 from telethon.tl import types
 
+from tg_mcp import media
 from tg_mcp.media import (
     PdfError,
     PdfText,
@@ -198,6 +202,33 @@ async def test_media_log_has_kind_and_size_but_no_bytes(caplog: pytest.LogCaptur
     assert f"tool=get_media chat_id={DEV_ID} message_id=1 kind=photo bytes={len(JPEG)}" in caplog.text
     assert content[1].data not in caplog.text
     assert "fake-jpeg" not in caplog.text
+
+
+REAL_PDF_WORKER = media._pdf_worker
+
+
+def slow_pdf_worker(*args: Any) -> None:
+    time.sleep(0.5)
+    REAL_PDF_WORKER(*args)
+
+
+def track_read_pdf(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    stats = {"calls": 0, "running": 0, "peak": 0}
+    lock = threading.Lock()
+
+    def tracked(*args: Any) -> PdfText:
+        with lock:
+            stats["calls"] += 1
+            stats["running"] += 1
+            stats["peak"] = max(stats["peak"], stats["running"])
+        try:
+            return read_pdf(*args)
+        finally:
+            with lock:
+                stats["running"] -= 1
+
+    monkeypatch.setattr("tg_mcp.tools_media.read_pdf", tracked)
+    return stats
 
 
 def merged_pdf(*texts: str) -> bytes:
@@ -437,6 +468,55 @@ async def test_pdf_pages_over_cap_are_not_read(monkeypatch: pytest.MonkeyPatch) 
     h = media_harness(PDF, files={1: merged_pdf("one", "two", "three")})
     data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
     assert (data["text"], data["pages"], data["truncated"]) == ("one\n\ntwo", 3, True)
+
+
+async def test_second_pdf_waits_for_the_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tg_mcp.tools_media.PDF_SLOTS", asyncio.Semaphore(1))
+    stats = track_read_pdf(monkeypatch)
+    h = media_harness(PDF, files={1: make_pdf("Hello PDF")})
+    first, second = await asyncio.gather(
+        h.call("get_media", chat_id=DEV_ID, message_id=1), h.call("get_media", chat_id=DEV_ID, message_id=1)
+    )
+    assert first["text"] == second["text"] == "Hello PDF"
+    assert (stats["calls"], stats["peak"]) == (2, 1)
+    assert multiprocessing.active_children() == []
+
+
+async def test_busy_pdf_slot_past_deadline_is_a_clear_error_without_a_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    slots = asyncio.Semaphore(1)
+    monkeypatch.setattr("tg_mcp.tools_media.PDF_SLOTS", slots)
+    monkeypatch.setattr("tg_mcp.media._pdf_worker", slow_pdf_worker)
+    stats = track_read_pdf(monkeypatch)
+    pdf = make_pdf("Hello PDF")
+    first = asyncio.create_task(media_harness(PDF, files={1: pdf}).call("get_media", chat_id=DEV_ID, message_id=1))
+    async with asyncio.timeout(5):
+        while not slots.locked():
+            await asyncio.sleep(0.01)
+    with pytest.raises(ToolError, match="Другой PDF ещё разбирается, повторите позже"):
+        await media_harness(PDF, files={1: pdf}, tool_timeout=0.5).call("get_media", chat_id=DEV_ID, message_id=1)
+    assert (await first)["text"] == "Hello PDF"
+    assert (stats["calls"], stats["peak"]) == (1, 1)
+    assert multiprocessing.active_children() == []
+
+
+async def test_cancelled_pdf_call_keeps_the_slot_until_its_child_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    slots = asyncio.Semaphore(1)
+    monkeypatch.setattr("tg_mcp.tools_media.PDF_SLOTS", slots)
+    monkeypatch.setattr("tg_mcp.media._pdf_worker", slow_pdf_worker)
+    stats = track_read_pdf(monkeypatch)
+    h = media_harness(PDF, files={1: make_pdf("Hello PDF")})
+    first = asyncio.create_task(h.call("get_media", chat_id=DEV_ID, message_id=1))
+    async with asyncio.timeout(5):
+        while stats["running"] == 0:
+            await asyncio.sleep(0.01)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert slots.locked()
+    monkeypatch.setattr("tg_mcp.media._pdf_worker", REAL_PDF_WORKER)
+    assert (await h.call("get_media", chat_id=DEV_ID, message_id=1))["text"] == "Hello PDF"
+    assert (stats["calls"], stats["peak"]) == (2, 1)
+    assert multiprocessing.active_children() == []
 
 
 def test_fix_surrogates() -> None:
