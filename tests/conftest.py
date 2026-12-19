@@ -56,7 +56,11 @@ WRITE_CALLS = frozenset(
         "SendReactionRequest",
     }
 )
-ALLOWED_WRITES: dict[str, set[str]] = {"send_message": {"send_message"}, "save_draft": {"SaveDraftRequest"}}
+ALLOWED_WRITES: dict[str, set[str]] = {
+    "send_message": {"send_message"},
+    "save_draft": {"SaveDraftRequest"},
+    "edit_message": {"edit_message"},
+}
 
 ME = types.User(id=1, first_name="Me", is_self=True, access_hash=100)
 ALICE = types.User(id=10, first_name="Alice", last_name="Smith", username="alice", access_hash=101)
@@ -80,6 +84,9 @@ BLOG = types.Channel(id=80, title="Blog", photo=types.ChatPhotoEmpty(), date=BAS
 GROUP = types.Channel(
     id=70, title="Blog chat", photo=types.ChatPhotoEmpty(), date=BASE, megagroup=True, access_hash=109
 )
+OWNED = types.Channel(
+    id=90, title="My channel", photo=types.ChatPhotoEmpty(), date=BASE, broadcast=True, creator=True, access_hash=105
+)
 
 ALICE_ID = utils.get_peer_id(ALICE)
 BOT_ID = utils.get_peer_id(BOT)
@@ -90,6 +97,7 @@ FORUM_ID = utils.get_peer_id(FORUM)
 PUBLIC_ID = utils.get_peer_id(PUBLIC)
 BLOG_ID = utils.get_peer_id(BLOG)
 GROUP_ID = utils.get_peer_id(GROUP)
+OWNED_ID = utils.get_peer_id(OWNED)
 
 
 def topic_header(top_id: int, reply_to: int | None = None) -> types.MessageReplyHeader:
@@ -691,6 +699,27 @@ class FakeTelegramClient:
         )
         chat.messages.append(sent)
         return sent
+
+    async def edit_message(
+        self,
+        entity: Any,
+        message: int,
+        text: str,
+        *,
+        formatting_entities: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        assert formatting_entities is not None
+        peer = utils.get_peer_id(entity)
+        self._record("edit_message", peer=peer, msg_id=message, text=text)
+        await self._enter("edit_message", peer)
+        target = next((m for m in self.chats[peer].messages if m.id == message), None)
+        if target is None:
+            raise errors.MessageIdInvalidError(request=None)
+        target.message = text
+        target.entities = formatting_entities
+        target.edit_date = BASE + timedelta(minutes=90)
+        return target
 
     @staticmethod
     def _reply_header(chat: FakeChat, reply_to: int | None) -> types.MessageReplyHeader | None:

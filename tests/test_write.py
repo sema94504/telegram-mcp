@@ -1,23 +1,36 @@
+from datetime import timedelta
 from typing import Any
 
 import pytest
 from conftest import (
+    ALICE,
     ALICE_ID,
     ALLOWED_WRITES,
+    BASE,
     BLOG_ID,
+    DEV,
     DEV_ID,
     FAMILY_ID,
     FORUM_ID,
     GROUP_ID,
+    ME,
+    OWNED,
+    OWNED_ID,
+    FakeChat,
     FakeTelegramClient,
     Harness,
     default_chats,
     discussion_chats,
     forum_chat,
     make_harness,
+    make_message,
     make_pdf,
 )
 from mcp.server.mcpserver.exceptions import ToolError
+from telethon import errors
+from telethon.tl import types
+
+from tg_mcp.tools_write import own_message_reason
 
 READ_TOOL_CALLS = [
     ("list_dialogs", {"unread_only": True}),
@@ -34,7 +47,27 @@ READ_TOOL_CALLS = [
 WRITE_TOOL_CALLS = [
     ("send_message", {"chat_id": ALICE_ID, "text": "ок"}),
     ("save_draft", {"chat_id": ALICE_ID, "text": "ок"}),
+    ("edit_message", {"chat_id": ALICE_ID, "message_id": 2, "text": "ок"}),
 ]
+
+ADMIN = types.Channel(
+    id=91,
+    title="Admin",
+    photo=types.ChatPhotoEmpty(),
+    date=BASE,
+    broadcast=True,
+    admin_rights=types.ChatAdminRights(edit_messages=True),
+)
+POSTER = types.Channel(
+    id=92,
+    title="Poster",
+    photo=types.ChatPhotoEmpty(),
+    date=BASE,
+    broadcast=True,
+    admin_rights=types.ChatAdminRights(post_messages=True),
+)
+MY_GROUP = types.Channel(id=93, title="Mine", photo=types.ChatPhotoEmpty(), date=BASE, megagroup=True, creator=True)
+FWD = types.MessageFwdHeader(date=BASE, from_name="X")
 
 
 @pytest.fixture
@@ -69,6 +102,7 @@ async def test_every_tool_is_classified_and_annotated(full: Harness) -> None:
     assert tools["send_message"].annotations.destructive_hint is False
     assert tools["save_draft"].annotations.idempotent_hint is True
     assert tools["save_draft"].annotations.destructive_hint is False
+    assert tools["edit_message"].annotations.destructive_hint is True
 
 
 async def test_send_markdown_becomes_entities(full: Harness) -> None:
@@ -230,4 +264,100 @@ async def test_save_draft_rejects_bad_arguments_without_telegram(
 ) -> None:
     with pytest.raises(ToolError, match=error):
         await full.call("save_draft", chat_id=ALICE_ID, **args)
+    assert full.client.calls == []
+
+
+@pytest.mark.parametrize(
+    ("message", "chat", "reason"),
+    [
+        (make_message(ALICE, 1, "x", sender=ME, out=True), ALICE, None),
+        (make_message(ME, 1, "заметка", sender=ME, out=True), ME, None),
+        (make_message(ALICE, 1, "x", sender=ALICE), ALICE, "чужое сообщение"),
+        (make_message(ALICE, 1, "x", sender=ME, out=True, fwd_from=FWD), ALICE, "пересланное сообщение"),
+        (make_message(DEV, 1, action=types.MessageActionChatAddUser(users=[1])), DEV, "служебное сообщение"),
+        (make_message(OWNED, 1, "пост", sender=OWNED), OWNED, None),
+        (make_message(ADMIN, 1, "пост другого админа", sender=ADMIN), ADMIN, None),
+        (make_message(POSTER, 1, "чужой пост", sender=POSTER), POSTER, "чужое сообщение"),
+        (make_message(OWNED, 1, "репост", sender=OWNED, fwd_from=FWD), OWNED, "пересланное сообщение"),
+        (make_message(MY_GROUP, 1, "участник", sender=ALICE), MY_GROUP, "чужое сообщение"),
+    ],
+)
+def test_own_message_reason(message: Any, chat: Any, reason: str | None) -> None:
+    assert own_message_reason(message, chat) == reason
+
+
+async def test_edit_own_message_keeps_formatting(full: Harness) -> None:
+    data = await full.call("edit_message", chat_id=ALICE_ID, message_id=2, text="как **дела**?")
+    edited = next(m for m in full.client.chats[ALICE_ID].messages if m.id == 2)
+    assert edited.message == "как дела?"
+    assert [type(e).__name__ for e in edited.entities] == ["MessageEntityBold"]
+    assert data["edited"]["id"] == 2
+
+
+async def test_edit_plain_keeps_literal_delimiters(full: Harness) -> None:
+    await full.call("edit_message", chat_id=ALICE_ID, message_id=2, text="**не жирный**", format="plain")
+    edited = next(m for m in full.client.chats[ALICE_ID].messages if m.id == 2)
+    assert (edited.message, edited.entities or []) == ("**не жирный**", [])
+
+
+async def test_edit_foreign_message_is_refused_before_telegram(full: Harness) -> None:
+    with pytest.raises(ToolError, match="нельзя изменить.*чужое"):
+        await full.call("edit_message", chat_id=ALICE_ID, message_id=3, text="x")
+    assert full.client.write_calls() == []
+
+
+async def test_edit_missing_message_is_a_clear_error(full: Harness) -> None:
+    with pytest.raises(ToolError, match="не найдено"):
+        await full.call("edit_message", chat_id=ALICE_ID, message_id=999, text="x")
+
+
+async def test_edit_time_limit_is_reported_with_telegram_code(full: Harness) -> None:
+    full.client.op_errors["edit_message"] = errors.MessageEditTimeExpiredError(request=None)
+    with pytest.raises(ToolError, match="MessageEditTimeExpiredError"):
+        await full.call("edit_message", chat_id=ALICE_ID, message_id=2, text="x")
+
+
+async def test_edit_checks_and_edits_the_same_message_of_the_same_chat(full: Harness) -> None:
+    await full.call("edit_message", chat_id=ALICE_ID, message_id=2, text="ок")
+    calls = [(name, kw) for name, kw in full.client.calls if name in ("get_messages", "edit_message")]
+    assert calls == [
+        ("get_messages", {"peer": ALICE_ID, "ids": 2}),
+        ("edit_message", {"peer": ALICE_ID, "msg_id": 2, "text": "ок"}),
+    ]
+
+
+async def test_edit_post_in_own_channel() -> None:
+    post = make_message(OWNED, 7, "пост", sender=OWNED)
+    harness = make_harness(FakeTelegramClient([FakeChat(OWNED, [post])]))
+    data = await harness.call("edit_message", chat_id=OWNED_ID, message_id=7, text="новый пост")
+    assert post.message == "новый пост"
+    assert data["edited"] == {"id": 7, "date": post.date.isoformat(), "link": "https://t.me/c/90/7"}
+    assert data["chat"]["id"] == OWNED_ID
+
+
+async def test_edit_without_returned_message_reports_the_checked_one(
+    full: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edit = full.client.edit_message
+
+    async def unconfirmed(*args: Any, **kwargs: Any) -> None:
+        await edit(*args, **kwargs)
+
+    monkeypatch.setattr(full.client, "edit_message", unconfirmed)
+    data = await full.call("edit_message", chat_id=ALICE_ID, message_id=2, text="ок")
+    assert data["edited"] == {"id": 2, "date": (BASE + timedelta(minutes=2)).isoformat()}
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        ({"message_id": 2, "text": ""}, "пуст"),
+        ({"message_id": 2, "text": "**  **"}, "пуст"),
+        ({"message_id": 2, "text": "я" * 4097}, "4096"),
+        ({"message_id": 0, "text": "x"}, "message_id"),
+    ],
+)
+async def test_edit_rejects_bad_arguments_without_telegram(full: Harness, args: dict[str, Any], error: str) -> None:
+    with pytest.raises(ToolError, match=error):
+        await full.call("edit_message", chat_id=ALICE_ID, **args)
     assert full.client.calls == []

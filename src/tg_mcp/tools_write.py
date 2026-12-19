@@ -6,6 +6,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from telethon.extensions import markdown
+from telethon.tl import types
 
 from tg_mcp.config import Settings
 from tg_mcp.limits import MAX_MESSAGE_CHARS
@@ -29,8 +30,27 @@ REPLY_HELP = "Ответить на сообщение с этим id из эт�
 THREAD_HELP = "Тема форума (id из list_topics, 1 - общая тема) или пост канала (id поста) для комментария"
 DRAFT_TEXT_HELP = f"Текст черновика, до {MAX_MESSAGE_CHARS} символов после разбора разметки; пустой - очистить черновик"
 DRAFT_REPLY_HELP = "Черновик ответа на сообщение с этим id из этого чата"
+EDIT_ID_HELP = "id своего сообщения из get_messages или search_messages этого чата"
+EDIT_TEXT_HELP = f"Новый текст сообщения целиком, до {MAX_MESSAGE_CHARS} символов после разбора разметки"
+
+SERVICE_MESSAGE = "служебное сообщение"
+FORWARDED_MESSAGE = "пересланное сообщение"
+FOREIGN_MESSAGE = "чужое сообщение"
 
 Format = Literal["markdown", "plain"]
+
+
+def own_message_reason(message: Any, chat: Any) -> str | None:
+    if isinstance(message, types.MessageService) or getattr(message, "action", None):
+        return SERVICE_MESSAGE
+    if getattr(message, "fwd_from", None):
+        return FORWARDED_MESSAGE
+    if message.out:
+        return None
+    broadcast = isinstance(chat, types.Channel) and chat.broadcast
+    if broadcast and (chat.creator or getattr(chat.admin_rights, "edit_messages", False)):
+        return None
+    return FOREIGN_MESSAGE
 
 
 def prepare_text(text: str, fmt: str) -> tuple[str, list[Any]]:
@@ -108,6 +128,30 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
 
         return await invoke("save_draft", fields, impl, gateway, timeout)
 
+    async def edit_message(
+        chat_id: Annotated[int, Field(description=CHAT_ID_HELP)],
+        message_id: Annotated[int, Field(description=EDIT_ID_HELP)],
+        text: Annotated[str, Field(description=EDIT_TEXT_HELP)],
+        format: Annotated[Format, Field(description=FORMAT_HELP)] = "markdown",
+    ) -> str:
+        fields: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text_len": len(text)}
+
+        async def impl() -> Payload:
+            check_message_id("message_id", message_id)
+            body, entities = prepare_text(text, format)
+            if not body.strip():
+                raise ToolError(EMPTY_TEXT)
+            entity = await gateway.resolve(chat_id)
+            message = await gateway.message(entity, message_id)
+            reason = own_message_reason(message, entity)
+            if reason is not None:
+                raise ToolError(f"Сообщение {message_id} нельзя изменить: {reason}")
+            edited = await gateway.edit(entity, message.id, body, entities)
+            result = write_result(message if edited is None else edited, entity)
+            return {"chat": chat_ref(entity), "edited": result}, 1
+
+        return await invoke("edit_message", fields, impl, gateway, timeout)
+
     tools: list[tuple[Callable[..., Awaitable[str]], str, str, ToolAnnotations]] = [
         (
             send_message,
@@ -132,6 +176,20 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             "reply_to - черновик ответа на сообщение этого чата. "
             "Ответ: draft с text_length (и reply_to, если задан) или cleared: true.",
             DRAFT,
+        ),
+        (
+            edit_message,
+            "Изменить своё сообщение",
+            "Изменить текст своего сообщения, только по явной просьбе пользователя. "
+            "Своё - то, что пользователь может отредактировать: его исходящие сообщения (в том числе в Избранном "
+            "и в группах) и посты каналов, где он создатель или админ с правом редактирования, включая посты "
+            "других админов. Чужое, пересланное или служебное сообщение - ошибка, правка в Telegram не отправляется. "
+            f"text заменяет текст целиком, до {MAX_MESSAGE_CHARS} символов после разбора разметки; "
+            "format - как у send_message: чтобы сохранить форматирование, передай текст из get_messages с правками; "
+            "у сообщения с text_truncated там неполный текст, правка им обрежет сообщение. "
+            "Если Telegram уже не даёт править старое сообщение, ошибка содержит его код "
+            "(например MessageEditTimeExpiredError). Ответ: edited - id, date и link сообщения.",
+            DESTRUCTIVE,
         ),
     ]
     for fn, title, description, annotations in tools:

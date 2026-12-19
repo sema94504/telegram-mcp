@@ -478,6 +478,12 @@ class TelegramGateway:
             raise SendUnconfirmed()
         return sent
 
+    async def edit(self, entity: Any, message_id: int, text: str, entities: list[Any]) -> Any:
+        return await self._run(
+            "edit_message",
+            lambda: self._client.edit_message(entity, message_id, text, formatting_entities=entities),
+        )
+
     async def save_draft(self, entity: Any, text: str, entities: list[Any], *, reply_to: int | None = None) -> None:
         request = functions.messages.SaveDraftRequest(
             peer=entity,

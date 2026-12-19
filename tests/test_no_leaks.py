@@ -11,6 +11,7 @@ from conftest import (
     FORUM_ID,
     INITIALIZE,
     MCP_HEADERS,
+    ME,
     ROUND,
     SECRET,
     SESSION,
@@ -42,6 +43,7 @@ FILE_NAME = "секретное-имя-файла-6161"
 TRANSCRIPT = "секретная-расшифровка-6262"
 SENT_TEXT = "секретный-отправляемый-текст-8181"
 DRAFT_TEXT = "секретный-текст-черновика-8282"
+EDITED_TEXT = "секретный-новый-текст-правки-8383"
 
 
 def leaky_client() -> FakeTelegramClient:
@@ -101,6 +103,7 @@ def assert_clean(text: str) -> None:
         TRANSCRIPT,
         SENT_TEXT,
         DRAFT_TEXT,
+        EDITED_TEXT,
         SESSION,
         SECRET,
         API_HASH,
@@ -226,6 +229,35 @@ async def test_draft_text_is_not_logged(debug_logging: None, caplog: pytest.LogC
     assert "text_len=0 cleared=True" in caplog.text
     assert "error=rpc:ChatWriteForbiddenError" in caplog.text
     assert_clean(caplog.text)
+
+
+async def test_edited_text_is_not_logged(debug_logging: None, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    own = make_message(DEV, 1, "привет", sender=ME, minutes=1, out=True)
+    harness = make_harness(FakeTelegramClient([FakeChat(DEV, [own])]))
+    await harness.call("edit_message", chat_id=DEV_ID, message_id=1, text=f"**{EDITED_TEXT}**")
+    with pytest.raises(ToolError):
+        await harness.call("edit_message", chat_id=DEV_ID, message_id=1, text=EDITED_TEXT * 200)
+    harness.client.op_errors["edit_message"] = errors.MessageEditTimeExpiredError(request=None)
+    with pytest.raises(ToolError):
+        await harness.call("edit_message", chat_id=DEV_ID, message_id=1, text=EDITED_TEXT, format="plain")
+
+    assert f"tool=edit_message chat_id={DEV_ID} message_id=1 text_len={len(EDITED_TEXT) + 4}" in caplog.text
+    assert "error=rpc:MessageEditTimeExpiredError" in caplog.text
+    assert_clean(caplog.text)
+
+
+async def test_telethon_unmapped_edit_warning_hides_edited_text(log_output: io.StringIO) -> None:
+    client = TelegramClient(StringSession(), 12345, API_HASH, receive_updates=False)
+    request = functions.messages.EditMessageRequest(peer=types.InputPeerSelf(), id=5, message=EDITED_TEXT)
+    echoed = types.Message(id=6, peer_id=types.PeerUser(1), date=None, message=EDITED_TEXT)
+    updates = types.Updates(
+        updates=[types.UpdateEditMessage(message=echoed, pts=1, pts_count=1)], users=[], chats=[], date=None, seq=0
+    )
+    assert client._get_response_message(request, updates, types.InputPeerSelf()) is None
+    output = log_output.getvalue()
+    assert "No random_id in EditMessageRequest to map to, returning None message for Updates" in output
+    assert_clean(output)
 
 
 async def test_http_requests_do_not_log_secret_path_or_texts(
