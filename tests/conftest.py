@@ -68,12 +68,15 @@ def make_message(
     sender: Any = None,
     minutes: int = 0,
     media: Any = None,
-    reply_to: int | None = None,
+    reply_to: int | types.MessageReplyHeader | None = None,
     out: bool = False,
     action: Any = None,
+    **fields: Any,
 ) -> Any:
     peer = utils.get_peer(chat)
     date = BASE + timedelta(minutes=minutes)
+    if isinstance(reply_to, int):
+        reply_to = types.MessageReplyHeader(reply_to_msg_id=reply_to) if reply_to else None
     if action is not None:
         msg = types.MessageService(id=msg_id, peer_id=peer, date=date, action=action)
     else:
@@ -85,7 +88,8 @@ def make_message(
             out=out,
             from_id=utils.get_peer(sender) if sender is not None else None,
             media=media,
-            reply_to=types.MessageReplyHeader(reply_to_msg_id=reply_to) if reply_to else None,
+            reply_to=reply_to,
+            **fields,
         )
     msg._sender = sender if sender is not None else (chat if isinstance(chat, types.User) else None)
     msg._chat = chat

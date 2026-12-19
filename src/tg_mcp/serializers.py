@@ -5,11 +5,13 @@ from datetime import datetime
 from typing import Any
 
 from telethon import utils
+from telethon.extensions import markdown
 from telethon.tl import types
 
 from tg_mcp.limits import to_json
 
 _CAMEL_RE = re.compile(r"(?<!^)(?=[A-Z])")
+_LINK_RE = re.compile(r"\[[^\]\n]*\]\([^)\s]+\)")
 
 
 def _snake(name: str) -> str:
@@ -24,6 +26,19 @@ def truncate(text: str, max_chars: int) -> tuple[str, bool]:
     if len(text) <= max_chars:
         return text, False
     return text[:max_chars] + "…", True
+
+
+def render_text(message: Any) -> str:
+    return markdown.unparse(message.message or "", message.entities or [])
+
+
+def cut_markdown(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    for match in _LINK_RE.finditer(text):
+        if match.start() < max_chars < match.end():
+            return text[: match.start()]
+    return text[:max_chars]
 
 
 def chat_type(entity: Any) -> str:
@@ -119,7 +134,9 @@ def media_info(media: Any) -> dict[str, Any] | None:
 
 
 def message_to_dict(message: Any, max_text_chars: int, *, with_chat: bool = False) -> dict[str, Any]:
-    text, cut = truncate(getattr(message, "message", None) or "", max_text_chars)
+    full = render_text(message)
+    cut = len(full) > max_text_chars
+    text = cut_markdown(full, max_text_chars) + "…" if cut else full
     reply = getattr(message, "reply_to", None)
     item: dict[str, Any] = {
         "id": message.id,
@@ -132,7 +149,7 @@ def message_to_dict(message: Any, max_text_chars: int, *, with_chat: bool = Fals
         item["chat"] = chat_ref(getattr(message, "chat", None), getattr(message, "chat_id", None))
     if cut:
         item["text_truncated"] = True
-        item["text_length"] = len(message.message)
+        item["text_length"] = len(full)
     media = media_info(getattr(message, "media", None))
     if media is not None:
         item["media"] = media
@@ -155,7 +172,7 @@ def shrink_message(item: dict[str, Any], max_chars: int) -> dict[str, Any]:
     low, high = 0, len(text)
     while low <= high:
         middle = (low + high) // 2
-        candidate = {**item, "text": text[:middle] + "…", "text_truncated": True, "text_length": length}
+        candidate = {**item, "text": cut_markdown(text, middle) + "…", "text_truncated": True, "text_length": length}
         if len(to_json(candidate)) + 1 <= max_chars:
             best, low = candidate, middle + 1
         else:
