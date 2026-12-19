@@ -8,6 +8,7 @@ from conftest import (
     ALLOWED_WRITES,
     BASE,
     BLOG_ID,
+    BOT_ID,
     DEV,
     DEV_ID,
     FAMILY_ID,
@@ -48,6 +49,7 @@ WRITE_TOOL_CALLS = [
     ("send_message", {"chat_id": ALICE_ID, "text": "ок"}),
     ("save_draft", {"chat_id": ALICE_ID, "text": "ок"}),
     ("edit_message", {"chat_id": ALICE_ID, "message_id": 2, "text": "ок"}),
+    ("delete_messages", {"chat_id": ALICE_ID, "message_ids": [2]}),
 ]
 
 ADMIN = types.Channel(
@@ -103,6 +105,7 @@ async def test_every_tool_is_classified_and_annotated(full: Harness) -> None:
     assert tools["save_draft"].annotations.idempotent_hint is True
     assert tools["save_draft"].annotations.destructive_hint is False
     assert tools["edit_message"].annotations.destructive_hint is True
+    assert tools["delete_messages"].annotations.destructive_hint is True
 
 
 async def test_send_markdown_becomes_entities(full: Harness) -> None:
@@ -374,3 +377,99 @@ async def test_edit_refuses_message_whose_text_was_seen_truncated() -> None:
     assert long.message == "я" * 98
     await harness.call("edit_message", chat_id=ALICE_ID, message_id=2, text="x")
     assert harness.client.write_calls() == ["edit_message"]
+
+
+async def test_delete_only_own_and_report_skipped_once(full: Harness) -> None:
+    data = await full.call("delete_messages", chat_id=ALICE_ID, message_ids=[2, 3, 999, 2, 3])
+    assert data["deleted"] == [{"id": 2, "date": "2026-12-01T12:02:00+00:00"}]
+    assert data["skipped"] == [{"id": 3, "reason": "чужое сообщение"}, {"id": 999, "reason": "не найдено"}]
+    assert ("delete_messages", {"peer": ALICE_ID, "ids": [2], "revoke": True}) in full.client.calls
+    assert [m.id for m in full.client.chats[ALICE_ID].messages] == [1, 3, 4, 5]
+
+
+async def test_delete_nothing_own_does_not_call_telegram_delete(full: Harness) -> None:
+    data = await full.call("delete_messages", chat_id=ALICE_ID, message_ids=[1, 3])
+    assert data["deleted"] == []
+    assert [s["id"] for s in data["skipped"]] == [1, 3]
+    assert full.client.write_calls() == []
+
+
+async def test_delete_repeated_foreign_ids_are_fetched_and_skipped_once(full: Harness) -> None:
+    data = await full.call("delete_messages", chat_id=ALICE_ID, message_ids=[1, 3, 1, 999, 3])
+    assert data["skipped"] == [
+        {"id": 1, "reason": "чужое сообщение"},
+        {"id": 3, "reason": "чужое сообщение"},
+        {"id": 999, "reason": "не найдено"},
+    ]
+    assert [kw["ids"] for name, kw in full.client.calls if name == "get_messages"] == [[1, 3, 999]]
+    assert full.client.write_calls() == []
+
+
+async def test_delete_for_me_only(full: Harness) -> None:
+    await full.call("delete_messages", chat_id=ALICE_ID, message_ids=[2], for_everyone=False)
+    assert full.client.calls[-1] == ("delete_messages", {"peer": ALICE_ID, "ids": [2], "revoke": False})
+
+
+async def test_delete_response_has_chat_and_for_everyone(full: Harness) -> None:
+    data = await full.call("delete_messages", chat_id=ALICE_ID, message_ids=[2], for_everyone=False)
+    assert data["chat"]["id"] == ALICE_ID
+    assert data["for_everyone"] is False
+    assert data["skipped"] == []
+
+
+async def test_delete_old_own_message_has_no_age_limit() -> None:
+    old = make_message(ALICE, 1, "старое", sender=ME, out=True, minutes=-400 * 24 * 60)
+    h = make_harness(FakeTelegramClient([FakeChat(ALICE, [old])]))
+    data = await h.call("delete_messages", chat_id=ALICE_ID, message_ids=[1])
+    assert [d["id"] for d in data["deleted"]] == [1]
+
+
+async def test_delete_result_has_link_where_telegram_gives_one() -> None:
+    h = make_harness(FakeTelegramClient([FakeChat(OWNED, [make_message(OWNED, 1, "пост", sender=OWNED)])]))
+    data = await h.call("delete_messages", chat_id=OWNED_ID, message_ids=[1])
+    assert data["deleted"] == [{"id": 1, "date": "2026-12-01T12:00:00+00:00", "link": "https://t.me/c/90/1"}]
+
+
+async def test_delete_reports_messages_telegram_did_not_delete(full: Harness) -> None:
+    extra = make_message(ALICE, 6, "ещё моё", sender=ME, out=True, minutes=6)
+    full.client.chats[ALICE_ID].messages.append(extra)
+    full.client.undeletable = {2}
+    data = await full.call("delete_messages", chat_id=ALICE_ID, message_ids=[2, 6])
+    assert [d["id"] for d in data["deleted"]] == [6]
+    assert data["skipped"] == [{"id": 2, "reason": "Telegram не удалил"}]
+    assert full.client.call_names().count("get_messages") == 2
+
+
+async def test_delete_skipped_keeps_input_order_across_reasons(full: Harness) -> None:
+    extra = make_message(ALICE, 6, "ещё моё", sender=ME, out=True, minutes=6)
+    full.client.chats[ALICE_ID].messages.append(extra)
+    full.client.undeletable = {2}
+    data = await full.call("delete_messages", chat_id=ALICE_ID, message_ids=[2, 3, 6])
+    assert data["skipped"] == [{"id": 2, "reason": "Telegram не удалил"}, {"id": 3, "reason": "чужое сообщение"}]
+    assert [d["id"] for d in data["deleted"]] == [6]
+
+
+async def test_delete_confirmed_by_pts_count_does_not_reread(full: Harness) -> None:
+    await full.call("delete_messages", chat_id=ALICE_ID, message_ids=[2])
+    assert full.client.call_names().count("get_messages") == 1
+
+
+async def test_delete_id_from_another_private_chat_is_not_found_and_survives(full: Harness) -> None:
+    data = await full.call("delete_messages", chat_id=ALICE_ID, message_ids=[401])
+    assert data["deleted"] == []
+    assert data["skipped"] == [{"id": 401, "reason": "не найдено"}]
+    assert full.client.write_calls() == []
+    assert [m.id for m in full.client.chats[BOT_ID].messages] == [401]
+
+
+@pytest.mark.parametrize("ids", [[], list(range(1, 102)), [0], [-5], [2, 2**31]])
+async def test_delete_validates_ids(full: Harness, ids: list[int]) -> None:
+    with pytest.raises(ToolError, match="message_ids"):
+        await full.call("delete_messages", chat_id=ALICE_ID, message_ids=ids)
+    assert full.client.calls == []
+
+
+async def test_delete_accepts_exactly_100_ids(full: Harness) -> None:
+    data = await full.call("delete_messages", chat_id=ALICE_ID, message_ids=list(range(1, 101)))
+    assert [d["id"] for d in data["deleted"]] == [2]
+    assert len(data["skipped"]) == 99

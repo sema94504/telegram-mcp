@@ -9,7 +9,7 @@ from telethon.extensions import markdown
 from telethon.tl import types
 
 from tg_mcp.config import Settings
-from tg_mcp.limits import MAX_MESSAGE_CHARS
+from tg_mcp.limits import MAX_DELETE_IDS, MAX_MESSAGE_CHARS
 from tg_mcp.serializers import chat_ref, render_text, write_result
 from tg_mcp.telegram import TelegramGateway
 from tg_mcp.tool_runtime import CHAT_ID_HELP, Payload, check_message_id, invoke
@@ -32,10 +32,14 @@ DRAFT_TEXT_HELP = f"Текст черновика, до {MAX_MESSAGE_CHARS} си
 DRAFT_REPLY_HELP = "Черновик ответа на сообщение с этим id из этого чата"
 EDIT_ID_HELP = "id своего сообщения из get_messages или search_messages этого чата"
 EDIT_TEXT_HELP = f"Новый текст сообщения целиком, до {MAX_MESSAGE_CHARS} символов после разбора разметки"
+DELETE_IDS_HELP = f"id своих сообщений этого чата из get_messages или search_messages, до {MAX_DELETE_IDS} за вызов"
+FOR_EVERYONE_HELP = "false - удалить только у себя; в каналах и супергруппах Telegram всегда удаляет у всех"
 
 SERVICE_MESSAGE = "служебное сообщение"
 FORWARDED_MESSAGE = "пересланное сообщение"
 FOREIGN_MESSAGE = "чужое сообщение"
+NOT_FOUND = "не найдено"
+NOT_DELETED = "Telegram не удалил"
 
 Format = Literal["markdown", "plain"]
 
@@ -61,6 +65,16 @@ def prepare_text(text: str, fmt: str) -> tuple[str, list[Any]]:
     if len(body) > MAX_MESSAGE_CHARS:
         raise ToolError(TOO_LONG)
     return body, list(entities)
+
+
+def unique_delete_ids(message_ids: list[int]) -> list[int]:
+    if not message_ids:
+        raise ToolError("message_ids пуст: нужен хотя бы один id сообщения")
+    if len(message_ids) > MAX_DELETE_IDS:
+        raise ToolError(f"message_ids: не больше {MAX_DELETE_IDS} id за вызов, передано {len(message_ids)}")
+    for index, message_id in enumerate(message_ids):
+        check_message_id(f"message_ids[{index}]", message_id)
+    return list(dict.fromkeys(message_ids))
 
 
 def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings) -> None:
@@ -158,6 +172,44 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
 
         return await invoke("edit_message", fields, impl, gateway, timeout)
 
+    async def delete_messages(
+        chat_id: Annotated[int, Field(description=CHAT_ID_HELP)],
+        message_ids: Annotated[list[int], Field(description=DELETE_IDS_HELP)],
+        for_everyone: Annotated[bool, Field(description=FOR_EVERYONE_HELP)] = True,
+    ) -> str:
+        fields: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_ids": ",".join(map(str, message_ids)),
+            "for_everyone": for_everyone,
+        }
+
+        async def impl() -> Payload:
+            ids = unique_delete_ids(message_ids)
+            entity = await gateway.resolve(chat_id)
+            found = {m.id: m for m in await gateway.messages_by_id(entity, ids) if m is not None}
+            reasons: dict[int, str] = {}
+            candidates: list[Any] = []
+            for message_id in ids:
+                message = found.get(message_id)
+                reason = NOT_FOUND if message is None else own_message_reason(message, entity)
+                if reason is None:
+                    candidates.append(message)
+                else:
+                    reasons[message_id] = reason
+            if candidates:
+                candidate_ids = [m.id for m in candidates]
+                removed = await gateway.delete(entity, candidate_ids, revoke=for_everyone)
+                if removed < len(candidate_ids):
+                    left = {m.id for m in await gateway.messages_by_id(entity, candidate_ids) if m is not None}
+                    reasons.update((i, NOT_DELETED) for i in candidate_ids if i in left)
+            deleted = [write_result(m, entity) for m in candidates if m.id not in reasons]
+            skipped = [{"id": i, "reason": reasons[i]} for i in ids if i in reasons]
+            fields.update(deleted=len(deleted), skipped=len(skipped))
+            payload = {"chat": chat_ref(entity), "deleted": deleted, "skipped": skipped, "for_everyone": for_everyone}
+            return payload, len(deleted)
+
+        return await invoke("delete_messages", fields, impl, gateway, timeout)
+
     tools: list[tuple[Callable[..., Awaitable[str]], str, str, ToolAnnotations]] = [
         (
             send_message,
@@ -195,6 +247,21 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             "текст с text_truncated неполный, им не править. "
             "Если Telegram уже не даёт править старое сообщение, ошибка содержит его код "
             "(например MessageEditTimeExpiredError). Ответ: edited - id, date и link сообщения.",
+            DESTRUCTIVE,
+        ),
+        (
+            delete_messages,
+            "Удалить свои сообщения",
+            "Удалить свои сообщения, только по явной просьбе пользователя. "
+            f"message_ids - до {MAX_DELETE_IDS} id сообщений этого чата за вызов. Удаляются только свои сообщения, "
+            "как у edit_message: исходящие (в том числе в Избранном и в группах) и посты каналов, где пользователь "
+            "создатель или админ с правом редактирования; срок давности удалению не мешает. "
+            "Чужие, пересланные, служебные и не найденные в этом чате сообщения не удаляются: "
+            "они перечислены в skipped (id и reason). "
+            "for_everyone=true (по умолчанию) - удалить у всех; false - только у себя, "
+            "но в каналах и супергруппах Telegram всегда удаляет у всех. "
+            "Ответ: deleted - id, date и link удалённых; сообщение, которое Telegram не удалил, - в skipped "
+            'с reason "Telegram не удалил". Свои сообщения чата находит search_messages(chat_id, from_user="me").',
             DESTRUCTIVE,
         ),
     ]

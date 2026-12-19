@@ -60,6 +60,7 @@ ALLOWED_WRITES: dict[str, set[str]] = {
     "send_message": {"send_message"},
     "save_draft": {"SaveDraftRequest"},
     "edit_message": {"edit_message"},
+    "delete_messages": {"delete_messages"},
 }
 
 ME = types.User(id=1, first_name="Me", is_self=True, access_hash=100)
@@ -372,6 +373,7 @@ class FakeTelegramClient:
         self.filter_from_fails = False
         self.requests: list[Any] = []
         self.drafts: dict[int, tuple[str, list[Any], int | None]] = {}
+        self.undeletable: set[int] = set()
 
     def _record(self, name: str, **kwargs: Any) -> None:
         self.calls.append((name, kwargs))
@@ -720,6 +722,22 @@ class FakeTelegramClient:
         target.entities = formatting_entities
         target.edit_date = BASE + timedelta(minutes=90)
         return target
+
+    async def delete_messages(self, entity: Any, message_ids: list[int], *, revoke: bool = True) -> Any:
+        peer = utils.get_peer_id(entity)
+        ids = list(message_ids)
+        self._record("delete_messages", peer=peer, ids=ids, revoke=revoke)
+        await self._enter("delete_messages", peer)
+        if isinstance(entity, types.Channel):
+            targets = [self.chats[peer]]
+        else:
+            targets = [c for c in self.chats.values() if isinstance(c.entity, (types.User, types.Chat))]
+        removable = set(ids) - self.undeletable
+        deleted: set[int] = set()
+        for chat in targets:
+            deleted.update(m.id for m in chat.messages if m.id in removable)
+            chat.messages[:] = [m for m in chat.messages if m.id not in removable]
+        return [SimpleNamespace(pts=1, pts_count=len(deleted))]
 
     @staticmethod
     def _reply_header(chat: FakeChat, reply_to: int | None) -> types.MessageReplyHeader | None:

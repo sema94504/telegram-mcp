@@ -469,6 +469,16 @@ class TelegramGateway:
             raise MessageNotFound(utils.get_peer_id(entity), message_id)
         return found
 
+    async def messages_by_id(self, entity: Any, ids: list[int]) -> list[Any | None]:
+        found = await self._run("get_messages", lambda: self._client.get_messages(entity, ids=list(ids)))
+        return list(found)
+
+    async def delete(self, entity: Any, ids: list[int], *, revoke: bool) -> int:
+        affected = await self._run(
+            "delete_messages", lambda: self._client.delete_messages(entity, list(ids), revoke=revoke)
+        )
+        return sum(result.pts_count for result in affected)
+
     async def send(self, entity: Any, text: str, entities: list[Any], *, reply_to: int | None = None) -> Any:
         sent = await self._run(
             "send_message",

@@ -247,6 +247,24 @@ async def test_edited_text_is_not_logged(debug_logging: None, caplog: pytest.Log
     assert_clean(caplog.text)
 
 
+async def test_deleted_messages_text_is_not_logged(debug_logging: None, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    own = make_message(DEV, 1, MESSAGE_TEXT, sender=ME, minutes=1, out=True)
+    foreign = make_message(DEV, 2, MESSAGE_TEXT, minutes=2)
+    harness = make_harness(FakeTelegramClient([FakeChat(DEV, [own, foreign])]))
+    await harness.call("delete_messages", chat_id=DEV_ID, message_ids=[1, 2, 3])
+    harness.client.chats[DEV_ID].messages.append(own)
+    harness.client.op_errors["delete_messages"] = errors.MessageDeleteForbiddenError(request=None)
+    with pytest.raises(ToolError):
+        await harness.call("delete_messages", chat_id=DEV_ID, message_ids=[1])
+
+    assert f"tool=delete_messages chat_id={DEV_ID} message_ids=1,2,3 for_everyone=True deleted=1 skipped=2" in (
+        caplog.text
+    )
+    assert "error=rpc:MessageDeleteForbiddenError" in caplog.text
+    assert_clean(caplog.text)
+
+
 async def test_telethon_unmapped_edit_warning_hides_edited_text(log_output: io.StringIO) -> None:
     client = TelegramClient(StringSession(), 12345, API_HASH, receive_updates=False)
     request = functions.messages.EditMessageRequest(peer=types.InputPeerSelf(), id=5, message=EDITED_TEXT)
