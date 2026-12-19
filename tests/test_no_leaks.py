@@ -77,6 +77,7 @@ async def test_tool_calls_do_not_log_texts_queries_or_secrets(
     await harness.call("get_unread")
     await harness.call("get_chat_info", chat_id=DEV_ID)
     await harness.call("list_dialogs")
+    await harness.call("list_dialogs", query=QUERY)
     with pytest.raises(ToolError):
         await harness.call("get_messages", chat_id=DEV_ID, since=MESSAGE_TEXT)
 

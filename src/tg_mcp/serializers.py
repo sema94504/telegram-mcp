@@ -253,10 +253,9 @@ def shrink_message(item: dict[str, Any], max_chars: int) -> dict[str, Any]:
 
 
 def dialog_to_dict(dialog: Any) -> dict[str, Any]:
-    return {
-        "id": dialog.id,
-        "title": dialog.name,
-        "type": chat_type(dialog.entity),
-        "unread_count": dialog.unread_count,
-        "last_message_date": iso(dialog.date),
-    }
+    item: dict[str, Any] = {"id": dialog.id, "title": dialog.name, "type": chat_type(dialog.entity)}
+    username = getattr(dialog.entity, "username", None)
+    if username:
+        item["username"] = username
+    item.update(unread_count=dialog.unread_count, last_message_date=iso(dialog.date))
+    return item

@@ -18,6 +18,12 @@ from conftest import (
 from mcp.server.mcpserver.exceptions import ToolError
 from telethon import errors
 
+from tg_mcp.limits import encode_cursor
+
+
+def ids(data: dict) -> list[int]:
+    return [d["id"] for d in data["dialogs"]]
+
 
 async def test_list_dialogs_fields(harness: Harness) -> None:
     data = await harness.call("list_dialogs")
@@ -27,6 +33,7 @@ async def test_list_dialogs_fields(harness: Harness) -> None:
         "id": ALICE_ID,
         "title": "Alice Smith",
         "type": "user",
+        "username": "alice",
         "unread_count": 2,
         "last_message_date": "2026-12-01T12:05:00+00:00",
     }
@@ -43,7 +50,40 @@ async def test_list_dialogs_unread_only_and_limit(harness: Harness) -> None:
     assert {d["id"] for d in unread["dialogs"]} == {ALICE_ID, DEV_ID, NEWS_ID}
     limited = await harness.call("list_dialogs", limit=2)
     assert limited["count"] == 2
-    assert harness.client.calls[-1] == ("iter_dialogs", {"limit": 2})
+    assert harness.client.calls[-1] == ("iter_dialogs", {"limit": 3})
+
+
+async def test_list_dialogs_query_matches_title_and_username(harness: Harness) -> None:
+    assert ids(await harness.call("list_dialogs", query="ali")) == [ALICE_ID]
+    assert ids(await harness.call("list_dialogs", query="@HELPER_bot")) == [BOT_ID]
+    assert ids(await harness.call("list_dialogs", query="нет такого")) == []
+    assert harness.client.forbidden_calls() == []
+
+
+async def test_list_dialogs_query_scans_all_dialogs_not_first_limit(harness: Harness) -> None:
+    assert ids(await harness.call("list_dialogs", query="helper", limit=1)) == [BOT_ID]
+    assert harness.client.calls[-1] == ("iter_dialogs", {"limit": None})
+
+
+async def test_list_dialogs_blank_query_lists_everything_and_long_query_is_rejected(harness: Harness) -> None:
+    assert len(ids(await harness.call("list_dialogs", query="  ", limit=2))) == 2
+    assert harness.client.calls[-1] == ("iter_dialogs", {"limit": 3})
+    with pytest.raises(ToolError, match="длиннее"):
+        await harness.call("list_dialogs", query="x" * 300)
+
+
+async def test_list_dialogs_cursor_pages_without_overlap(harness: Harness) -> None:
+    first = await harness.call("list_dialogs", limit=2)
+    second = await harness.call("list_dialogs", limit=2, cursor=first["next_cursor"])
+    third = await harness.call("list_dialogs", limit=2, cursor=second["next_cursor"])
+    assert ids(first) + ids(second) + ids(third) == [NEWS_ID, DEV_ID, FAMILY_ID, ALICE_ID, BOT_ID]
+    assert third["next_cursor"] is None
+
+
+@pytest.mark.parametrize("cursor", ["мусор", encode_cursor(999)])
+async def test_list_dialogs_rejects_bad_or_stale_cursor(harness: Harness, cursor: str) -> None:
+    with pytest.raises(ToolError, match="cursor"):
+        await harness.call("list_dialogs", cursor=cursor)
 
 
 async def test_get_messages_fields_and_media(harness: Harness) -> None:

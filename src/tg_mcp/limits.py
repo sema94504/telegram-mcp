@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -24,6 +25,18 @@ def clamp(value: int, low: int = 1, high: int = MAX_LIMIT) -> int:
 
 def to_json(payload: Any) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def encode_cursor(peer_id: int) -> str:
+    return base64.urlsafe_b64encode(to_json({"after": peer_id}).encode()).decode().rstrip("=")
+
+
+def decode_cursor(value: str) -> int:
+    data = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+    after = data.get("after") if isinstance(data, dict) else None
+    if not isinstance(after, int) or isinstance(after, bool):
+        raise ValueError("cursor")
+    return after
 
 
 class Budget:

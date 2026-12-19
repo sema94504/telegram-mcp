@@ -1,3 +1,4 @@
+import base64
 import json
 from datetime import timedelta
 
@@ -5,6 +6,7 @@ import pytest
 from conftest import (
     ALICE,
     ALICE_ID,
+    BASE,
     DEV,
     DEV_ID,
     FAMILY,
@@ -21,8 +23,9 @@ from conftest import (
     make_message,
 )
 from telethon import utils
+from telethon.tl import types
 
-from tg_mcp.limits import Budget, TokenBucket, clamp
+from tg_mcp.limits import Budget, TokenBucket, clamp, decode_cursor, encode_cursor
 
 
 def chat_with_long_messages(count: int, length: int) -> FakeChat:
@@ -30,6 +33,25 @@ def chat_with_long_messages(count: int, length: int) -> FakeChat:
         make_message(DEV, i, f"{i:04d}" + "я" * (length - 4), sender=ALICE, minutes=i) for i in range(1, count + 1)
     ]
     return FakeChat(DEV, messages)
+
+
+def channels_with_long_titles(count: int, length: int) -> list[FakeChat]:
+    chats = []
+    for i in range(count):
+        entity = types.Channel(
+            id=1000 + i,
+            title=f"{i:02d}" + "я" * (length - 2),
+            photo=types.ChatPhotoEmpty(),
+            date=BASE,
+            broadcast=True,
+            access_hash=i,
+        )
+        chats.append(FakeChat(entity, [make_message(entity, 1, "x", minutes=i)]))
+    return chats
+
+
+def b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
 @pytest.mark.parametrize(("requested", "effective"), [(1000, 200), (200, 200), (0, 1), (-5, 1), (7, 7)])
@@ -133,6 +155,49 @@ async def test_every_tool_respects_response_budget(tool: str, args: dict) -> Non
     assert len(raw) <= 6000
     if tool != "list_dialogs":
         assert json.loads(raw)["truncated"] is True
+
+
+async def test_list_dialogs_budget_cut_offers_next_cursor() -> None:
+    chats = channels_with_long_titles(30, 300)
+    order = [c.peer_id for c in reversed(chats)]
+    harness = make_harness(FakeTelegramClient(chats), MAX_RESPONSE_CHARS=6000, MAX_TEXT_CHARS=1000)
+    raw = await harness.raw("list_dialogs")
+    assert len(raw) <= 6000
+    first = json.loads(raw)
+    assert first["truncated"] is True
+    assert 0 < first["count"] < 30
+    assert first["next_cursor"] == encode_cursor(first["dialogs"][-1]["id"])
+
+    second = await harness.call("list_dialogs", cursor=first["next_cursor"])
+    pages = [d["id"] for d in first["dialogs"] + second["dialogs"]]
+    assert pages == order[: len(pages)]
+    assert second["count"] > 0
+
+
+def test_cursor_round_trip_is_urlsafe_without_padding() -> None:
+    cursor = encode_cursor(-1001234567890)
+    assert "=" not in cursor
+    assert json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))) == {"after": -1001234567890}
+    assert decode_cursor(cursor) == -1001234567890
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "мусор",
+        "!!!",
+        b64(b"{}"),
+        b64(b"[1]"),
+        b64(b'{"after":"1"}'),
+        b64(b'{"after":true}'),
+        b64(b'{"after":1.5}'),
+        b64(b"\xff\xfe"),
+    ],
+)
+def test_decode_cursor_rejects_garbage(value: str) -> None:
+    with pytest.raises(ValueError):
+        decode_cursor(value)
 
 
 def test_budget_accounts_for_items() -> None:

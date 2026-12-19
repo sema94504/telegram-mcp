@@ -5,6 +5,8 @@ from conftest import ALICE_ID, DEV_ID, FAMILY_ID, NEWS_ID, FakeTelegramClient, H
 from mcp.server.mcpserver.exceptions import ToolError
 from telethon import errors
 
+from tg_mcp.limits import encode_cursor
+
 ALLOWED = f"{ALICE_ID},{DEV_ID}"
 
 
@@ -18,6 +20,18 @@ async def test_list_dialogs_shows_only_allowed(limited: Harness) -> None:
     assert {d["id"] for d in data["dialogs"]} == {ALICE_ID, DEV_ID}
     unread = await limited.call("list_dialogs", unread_only=True)
     assert {d["id"] for d in unread["dialogs"]} == {ALICE_ID, DEV_ID}
+
+
+async def test_list_dialogs_query_and_cursor_stay_within_allowed(limited: Harness) -> None:
+    assert (await limited.call("list_dialogs", query="news"))["dialogs"] == []
+    first = await limited.call("list_dialogs", limit=1)
+    second = await limited.call("list_dialogs", limit=1, cursor=first["next_cursor"])
+    assert [d["id"] for d in first["dialogs"] + second["dialogs"]] == [DEV_ID, ALICE_ID]
+    assert second["next_cursor"] is None
+    calls = len(limited.client.calls)
+    with pytest.raises(ToolError, match="cursor"):
+        await limited.call("list_dialogs", cursor=encode_cursor(NEWS_ID))
+    assert len(limited.client.calls) == calls
 
 
 @pytest.mark.parametrize("tool", ["get_messages", "get_chat_info"])

@@ -62,6 +62,11 @@ class RequestTimeout(GatewayError):
         super().__init__(f"Telegram не ответил за {seconds:g} с, повторите позже")
 
 
+class CursorExpired(GatewayError):
+    def __init__(self) -> None:
+        super().__init__("cursor устарел: диалог больше не найден, запросите список без cursor")
+
+
 class StartupError(RuntimeError):
     pass
 
@@ -70,6 +75,11 @@ def describe_rpc_error(exc: errors.RPCError) -> str:
     if type(exc).__module__.endswith("rpcbaseerrors"):
         return str(exc.message)
     return type(exc).__name__
+
+
+def _dialog_matches(dialog: Any, needle: str) -> bool:
+    names = (dialog.name, getattr(dialog.entity, "username", None))
+    return any(needle in name.casefold() for name in names if name)
 
 
 def create_client(settings: Settings) -> TelegramClient:
@@ -271,20 +281,33 @@ class TelegramGateway:
         self.check_allowed(utils.get_peer_id(entity))
         return entity
 
-    async def dialogs(self, limit: int, *, unread_only: bool = False) -> list[Any]:
-        filtered = unread_only or self._allowed is not None
+    async def dialogs(
+        self, limit: int, *, unread_only: bool = False, query: str | None = None, after: int | None = None
+    ) -> tuple[list[Any], bool]:
+        if after is not None and not self.is_allowed(after):
+            raise CursorExpired()
+        needle = query.casefold() if query else None
+        full_scan = unread_only or needle is not None or after is not None or self._allowed is not None
 
-        async def collect() -> list[Any]:
-            result = []
-            async for dialog in self._client.iter_dialogs(limit=None if filtered else limit):
+        async def collect() -> tuple[list[Any], bool]:
+            result: list[Any] = []
+            skipping = after is not None
+            async for dialog in self._client.iter_dialogs(limit=None if full_scan else limit + 1):
+                if skipping:
+                    skipping = dialog.id != after
+                    continue
                 if not self.is_allowed(dialog.id):
                     continue
                 if unread_only and dialog.unread_count <= 0:
                     continue
-                result.append(dialog)
+                if needle is not None and not _dialog_matches(dialog, needle):
+                    continue
                 if len(result) >= limit:
-                    break
-            return result
+                    return result, True
+                result.append(dialog)
+            if skipping:
+                raise CursorExpired()
+            return result, False
 
         return await self._run("iter_dialogs", collect, scan=True)
 

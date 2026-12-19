@@ -11,7 +11,17 @@ from pydantic import Field
 from telethon import errors
 
 from tg_mcp.config import Settings
-from tg_mcp.limits import ENVELOPE_RESERVE, MAX_LIMIT, MAX_QUERY_CHARS, MAX_UNREAD_CHATS, Budget, clamp, to_json
+from tg_mcp.limits import (
+    ENVELOPE_RESERVE,
+    MAX_LIMIT,
+    MAX_QUERY_CHARS,
+    MAX_UNREAD_CHATS,
+    Budget,
+    clamp,
+    decode_cursor,
+    encode_cursor,
+    to_json,
+)
 from tg_mcp.serializers import chat_ref, dialog_to_dict, message_to_dict, person_ref, shrink_message, truncate
 from tg_mcp.telegram import (
     ChatNotFound,
@@ -120,17 +130,49 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
     async def list_dialogs(
         limit: Annotated[int, Field(description=f"Сколько диалогов вернуть, 1..{MAX_LIMIT}")] = 50,
         unread_only: Annotated[bool, Field(description="Только диалоги с непрочитанными сообщениями")] = False,
+        query: Annotated[
+            str | None,
+            Field(description="Подстрока названия или username чата без учёта регистра; ищет по всем диалогам"),
+        ] = None,
+        cursor: Annotated[str | None, Field(description="next_cursor из прошлого ответа: следующая страница")] = None,
     ) -> str:
         effective = clamp(limit)
+        text = (query or "").strip().removeprefix("@")
+        position = (cursor or "").strip()
 
         async def impl() -> Payload:
-            dialogs = await gateway.dialogs(effective, unread_only=unread_only)
+            if len(text) > MAX_QUERY_CHARS:
+                raise ToolError(f"query длиннее {MAX_QUERY_CHARS} символов")
+            after = None
+            if position:
+                try:
+                    after = decode_cursor(position)
+                except ValueError:
+                    raise ToolError(
+                        "cursor не распознан: передайте next_cursor из прошлого ответа без изменений"
+                    ) from None
+            dialogs, has_more = await gateway.dialogs(
+                effective, unread_only=unread_only, query=text or None, after=after
+            )
             budget = Budget(max_response)
             items = budget.fit([dialog_to_dict(d) for d in dialogs])
-            payload = {"dialogs": items, "count": len(items), "limit": effective, "truncated": budget.exhausted}
+            more = (has_more or len(items) < len(dialogs)) and bool(items)
+            payload = {
+                "dialogs": items,
+                "count": len(items),
+                "limit": effective,
+                "truncated": budget.exhausted,
+                "next_cursor": encode_cursor(items[-1]["id"]) if more else None,
+            }
             return payload, len(items)
 
-        return await run("list_dialogs", {"limit": effective, "unread_only": unread_only}, impl)
+        fields = {
+            "limit": effective,
+            "unread_only": unread_only,
+            "query_len": len(text) or None,
+            "cursor": bool(position),
+        }
+        return await run("list_dialogs", fields, impl)
 
     async def get_messages(
         chat_id: Annotated[int, Field(description=CHAT_ID_HELP)],
@@ -337,8 +379,9 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
         (
             list_dialogs,
             "Список диалогов",
-            "Диалоги аккаунта: id, название, тип, число непрочитанных, дата последнего сообщения. "
-            "Сортировка как в клиенте Telegram.",
+            "Диалоги аккаунта: id, название, тип, username, число непрочитанных, дата последнего сообщения. "
+            "Сортировка как в клиенте Telegram. query ищет чат по подстроке названия или username среди всех диалогов. "
+            "Следующая страница: передай cursor=next_cursor из прошлого ответа.",
         ),
         (
             get_messages,

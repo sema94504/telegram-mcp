@@ -80,7 +80,8 @@ async def test_flood_wait_sleep_does_not_hold_the_semaphore() -> None:
     concurrent: list[int] = []
 
     async def sleep(seconds: float) -> None:
-        concurrent.append(len(await asyncio.wait_for(gateway.dialogs(1), 1)))
+        dialogs, _ = await asyncio.wait_for(gateway.dialogs(1), 1)
+        concurrent.append(len(dialogs))
 
     gateway = TelegramGateway(client, allowed_chats=None, flood_wait_max=30, max_concurrency=1, sleep=sleep)
     messages, _ = await gateway.history(ALICE, 2)
