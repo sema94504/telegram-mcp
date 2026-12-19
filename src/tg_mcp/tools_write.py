@@ -40,6 +40,7 @@ FORWARDED_MESSAGE = "пересланное сообщение"
 FOREIGN_MESSAGE = "чужое сообщение"
 NOT_FOUND = "не найдено"
 NOT_DELETED = "Telegram не удалил"
+LOGGED_IDS = 5
 
 Format = Literal["markdown", "plain"]
 
@@ -183,9 +184,11 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
         message_ids: Annotated[list[int], Field(description=DELETE_IDS_HELP)],
         for_everyone: Annotated[bool, Field(description=FOR_EVERYONE_HELP)] = True,
     ) -> str:
+        preview = ",".join(map(str, message_ids[:LOGGED_IDS]))
         fields: dict[str, Any] = {
             "chat_id": chat_id,
-            "message_ids": ",".join(map(str, message_ids)),
+            "ids_count": len(message_ids),
+            "message_ids": preview + (",..." if len(message_ids) > LOGGED_IDS else ""),
             "for_everyone": for_everyone,
         }
 

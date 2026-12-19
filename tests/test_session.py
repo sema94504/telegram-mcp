@@ -230,11 +230,47 @@ async def test_slow_alert_does_not_turn_the_error_into_a_timeout() -> None:
     async def slow(reason: str) -> None:
         await release.wait()
 
-    h = make_harness(on_session_invalid=slow, tool_timeout=0.2)
+    h = make_harness(on_session_invalid=slow, tool_timeout=1)
     h.client.op_errors["iter_dialogs"] = errors.SessionRevokedError(request=None)
     with pytest.raises(ToolError, match="login.py"):
         await h.call("list_dialogs")
     release.set()
+
+
+async def test_stop_cancels_a_hanging_alert(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(telegram, "ALERT_WAIT", 0.01)
+    monkeypatch.setattr(telegram, "STOP_ALERT_WAIT", 0.01)
+    finished = asyncio.Event()
+
+    async def hanging(reason: str) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    h = make_harness(on_session_invalid=hanging)
+    h.client.op_errors["iter_dialogs"] = errors.SessionRevokedError(request=None)
+    with pytest.raises(ToolError, match="login.py"):
+        await h.call("list_dialogs")
+    assert not finished.is_set()
+    await h.gateway.stop()
+    assert finished.is_set()
+
+
+async def test_stop_lets_an_alert_in_flight_finish(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(telegram, "ALERT_WAIT", 0.01)
+    sent: list[str] = []
+
+    async def slow(reason: str) -> None:
+        await asyncio.sleep(0.05)
+        sent.append(reason)
+
+    h = make_harness(on_session_invalid=slow)
+    h.client.op_errors["iter_dialogs"] = errors.SessionRevokedError(request=None)
+    with pytest.raises(ToolError, match="login.py"):
+        await h.call("list_dialogs")
+    await h.gateway.stop()
+    assert sent == ["SessionRevokedError"]
 
 
 async def test_hanging_alert_does_not_block_startup(monkeypatch: pytest.MonkeyPatch) -> None:

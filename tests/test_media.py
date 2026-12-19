@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import multiprocessing
+import os
 import threading
 import time
 from typing import Any
@@ -18,6 +19,7 @@ from conftest import (
     PDF,
     PNG,
     ROUND,
+    SESSION,
     STICKER,
     VOICE,
     FakeChat,
@@ -221,6 +223,14 @@ REAL_PDF_WORKER = media._pdf_worker
 
 def slow_pdf_worker(*args: Any) -> None:
     time.sleep(0.5)
+    REAL_PDF_WORKER(*args)
+
+
+def env_reporting_pdf_worker(*args: Any) -> None:
+    def report(data: bytes, max_chars: int, max_pages: int) -> PdfText:
+        return PdfText(json.dumps(sorted(os.environ)), 1, False)
+
+    media.extract_pdf_text = report
     REAL_PDF_WORKER(*args)
 
 
@@ -453,6 +463,23 @@ async def test_pdf_parse_out_of_memory_is_a_clear_error(monkeypatch: pytest.Monk
     with pytest.raises(ToolError, match="PDF не удалось разобрать: превышен предел памяти"):
         await h.call("get_media", chat_id=DEV_ID, message_id=1)
     assert multiprocessing.active_children() == []
+
+
+async def test_pdf_child_that_cannot_start_is_a_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def no_more_processes(self: Any) -> None:
+        raise BlockingIOError(11, "Resource temporarily unavailable")
+
+    monkeypatch.setattr(multiprocessing.context.SpawnProcess, "start", no_more_processes)
+    h = media_harness(PDF, files={1: make_pdf("Hello PDF")})
+    with pytest.raises(ToolError, match="PDF не удалось разобрать: превышен предел"):
+        await h.call("get_media", chat_id=DEV_ID, message_id=1)
+
+
+async def test_pdf_child_does_not_see_server_secrets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TG_SESSION", SESSION)
+    monkeypatch.setattr("tg_mcp.media._pdf_worker", env_reporting_pdf_worker)
+    data = await media_harness(PDF, files={1: make_pdf("Hello PDF")}).call("get_media", chat_id=DEV_ID, message_id=1)
+    assert json.loads(data["text"]) == []
 
 
 def test_pdf_timeout_never_exceeds_time_left() -> None:

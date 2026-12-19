@@ -36,6 +36,7 @@ THREAD_SEARCH_LIMIT = 100
 TRANSCRIBE_POLL_INTERVAL = 2.0
 TRANSCRIBE_MAX_WAIT = 10.0
 ALERT_WAIT = 15.0
+STOP_ALERT_WAIT = 5.0
 MENTION_URL = re.compile(r"^@|\+|tg://user\?id=(\d+)")
 
 SESSION_ERRORS = (
@@ -341,6 +342,11 @@ class TelegramGateway:
             logger.warning("dialog cache warm-up failed: %s", type(exc).__name__)
 
     async def stop(self) -> None:
+        alert = self._alert
+        if alert is not None and not alert.done():
+            await asyncio.wait({alert}, timeout=STOP_ALERT_WAIT)
+            alert.cancel()
+            await asyncio.gather(alert, return_exceptions=True)
         await self._safe_disconnect()
 
     async def _safe_disconnect(self) -> None:

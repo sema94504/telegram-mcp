@@ -265,11 +265,21 @@ async def test_deleted_messages_text_is_not_logged(debug_logging: None, caplog: 
     with pytest.raises(ToolError):
         await harness.call("delete_messages", chat_id=DEV_ID, message_ids=[1])
 
-    assert f"tool=delete_messages chat_id={DEV_ID} message_ids=1,2,3 for_everyone=True deleted=1 skipped=2" in (
-        caplog.text
+    assert (
+        f"tool=delete_messages chat_id={DEV_ID} ids_count=3 message_ids=1,2,3 for_everyone=True deleted=1 skipped=2"
+        in caplog.text
     )
     assert "error=rpc:MessageDeleteForbiddenError" in caplog.text
     assert_clean(caplog.text)
+
+
+async def test_delete_log_has_id_count_and_only_the_first_ids(caplog: pytest.LogCaptureFixture) -> None:
+    harness = make_harness()
+    with caplog.at_level(logging.INFO, logger="tg_mcp"), pytest.raises(ToolError, match="не больше 100"):
+        await harness.call("delete_messages", chat_id=DEV_ID, message_ids=list(range(1, 1001)))
+    line = next(r.getMessage() for r in caplog.records if "tool=delete_messages" in r.getMessage())
+    assert f"chat_id={DEV_ID} ids_count=1000 message_ids=1,2,3,4,5,... for_everyone=True" in line
+    assert len(line) < 200
 
 
 async def test_telethon_unmapped_edit_warning_hides_edited_text(log_output: io.StringIO) -> None:

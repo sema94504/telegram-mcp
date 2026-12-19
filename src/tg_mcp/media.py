@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import multiprocessing
+import os
 import resource
 import threading
 import time
@@ -128,6 +129,7 @@ def _pdf_worker(
     memory_bytes: int,
     cpu_seconds: int,
 ) -> None:
+    os.environ.clear()
     logging.disable(logging.CRITICAL)
     warnings.simplefilter("ignore")
     _set_limit(resource.RLIMIT_CORE, 0)
@@ -163,7 +165,10 @@ def read_pdf(data: bytes, max_chars: int, time_left: float | None = None) -> Pdf
     watchdog = threading.Timer(timeout, worker.kill)
     watchdog.daemon = True
     try:
-        worker.start()
+        try:
+            worker.start()
+        except OSError:
+            raise PdfLimitError("start") from None
         deadline = time.monotonic() + timeout
         watchdog.start()
         data_reader.close()
