@@ -1,3 +1,4 @@
+import asyncio
 from datetime import timedelta
 from typing import Any
 
@@ -31,6 +32,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from telethon import errors
 from telethon.tl import types
 
+from tg_mcp.telegram import TelegramGateway, TelegramUnavailable
 from tg_mcp.tools_write import own_message_reason
 
 READ_TOOL_CALLS = [
@@ -70,6 +72,7 @@ POSTER = types.Channel(
 )
 MY_GROUP = types.Channel(id=93, title="Mine", photo=types.ChatPhotoEmpty(), date=BASE, megagroup=True, creator=True)
 FWD = types.MessageFwdHeader(date=BASE, from_name="X")
+MAY_HAVE_GONE = "сообщение могло уйти, проверьте get_messages перед повтором"
 
 
 @pytest.fixture
@@ -167,6 +170,91 @@ async def test_send_without_returned_message_asks_to_check_before_retry(
     with pytest.raises(ToolError, match="проверьте get_messages"):
         await full.call("send_message", chat_id=ALICE_ID, text="ок")
     assert full.client.write_calls() == ["send_message"]
+
+
+async def send_error(harness: Harness) -> str:
+    async with asyncio.timeout(5):
+        with pytest.raises(ToolError) as caught:
+            await harness.call("send_message", chat_id=ALICE_ID, text="ок")
+    return str(caught.value).removeprefix("Error executing tool send_message: ")
+
+
+@pytest.mark.parametrize(
+    ("timeouts", "error", "reason"),
+    [
+        ({"request_timeout": 0.05}, None, "Telegram не ответил за 0.05 с"),
+        ({"tool_timeout": 0.05}, None, "Вызов не уложился в TOOL_TIMEOUT=0.05 с"),
+        ({}, ConnectionError(), "Связь с Telegram прервалась"),
+    ],
+    ids=["request_timeout", "tool_deadline", "connection_lost"],
+)
+async def test_send_failure_after_request_says_it_may_have_gone(
+    timeouts: dict[str, float], error: Exception | None, reason: str
+) -> None:
+    client = FakeTelegramClient()
+    if error is None:
+        client.hang.add("send_message")
+    else:
+        client.op_errors["send_message"] = error
+    harness = make_harness(client, **timeouts)
+    assert await send_error(harness) == f"{reason}: {MAY_HAVE_GONE}"
+    assert client.write_calls() == ["send_message"]
+
+
+async def test_send_deadline_before_send_keeps_retry_wording() -> None:
+    harness = make_harness(tool_timeout=0.05)
+    harness.client.hang.add("get_entity")
+    assert await send_error(harness) == (
+        "Вызов не уложился в TOOL_TIMEOUT=0.05 с: Telegram отвечает медленно, повторите позже"
+    )
+    assert harness.client.write_calls() == []
+
+
+@pytest.mark.parametrize(
+    ("hangs", "message"),
+    [
+        (False, "Нет связи с Telegram, повторите позже"),
+        (True, "Вызов не уложился в TOOL_TIMEOUT=0.2 с: Telegram отвечает медленно, повторите позже"),
+    ],
+    ids=["connect_error", "connect_hangs"],
+)
+async def test_send_reconnect_failure_before_request_keeps_retry_wording(
+    monkeypatch: pytest.MonkeyPatch, hangs: bool, message: str
+) -> None:
+    harness = make_harness(tool_timeout=0.2)
+    resolve = harness.gateway.resolve
+
+    async def resolve_then_disconnect(chat_id: int) -> Any:
+        entity = await resolve(chat_id)
+        harness.client.connected = False
+        harness.client.connect_hangs = hangs
+        harness.client.connect_error = ConnectionError()
+        return entity
+
+    monkeypatch.setattr(harness.gateway, "resolve", resolve_then_disconnect)
+    assert await send_error(harness) == message
+    assert harness.client.write_calls() == []
+
+
+async def test_send_refused_by_flood_wait_then_disconnected_is_safe_to_retry() -> None:
+    client = FakeTelegramClient()
+    client.connected = True
+    client.flood["send_message"] = [3]
+
+    async def disconnect(seconds: float) -> None:
+        client.connected = False
+        client.connect_error = ConnectionError()
+
+    gateway = TelegramGateway(client, allowed_chats=None, flood_wait_max=60, sleep=disconnect)
+    with pytest.raises(TelegramUnavailable):
+        await gateway.send(ALICE, "ок", [])
+    assert client.write_calls() == ["send_message"]
+
+
+async def test_send_description_warns_against_blind_retry(full: Harness) -> None:
+    tools = {t.name: t for t in await full.mcp.list_tools()}
+    assert "могло уйти" in tools["send_message"].description
+    assert "get_messages" in tools["send_message"].description
 
 
 @pytest.mark.parametrize("text", ["", "   ", "**  **", "я" * 4097])

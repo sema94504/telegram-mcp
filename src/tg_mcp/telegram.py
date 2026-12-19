@@ -76,6 +76,7 @@ class TelegramUnavailable(GatewayError):
 
 class RequestTimeout(GatewayError):
     def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
         super().__init__(f"Telegram не ответил за {seconds:g} с, повторите позже")
 
 
@@ -110,10 +111,8 @@ class MessageNotFound(GatewayError):
 
 
 class SendUnconfirmed(GatewayError):
-    def __init__(self) -> None:
-        super().__init__(
-            "Telegram не вернул отправленное сообщение: оно могло уйти, проверьте get_messages перед повтором"
-        )
+    def __init__(self, reason: str = "Telegram не подтвердил отправку") -> None:
+        super().__init__(f"{reason}: сообщение могло уйти, проверьте get_messages перед повтором")
 
 
 class DownloadFailed(GatewayError):
@@ -178,6 +177,7 @@ def create_client(settings: Settings) -> TelegramClient:
 class CallBudget:
     flood_wait_left: float
     soft_deadline: float | None = None
+    send_issued: bool = False
 
 
 _call_budget: ContextVar[CallBudget | None] = ContextVar("tg_mcp_call_budget", default=None)
@@ -254,10 +254,15 @@ class TelegramGateway:
     async def tool_call(self, timeout: float) -> AsyncIterator[None]:
         deadline = asyncio.get_running_loop().time() + timeout
         soft_deadline = deadline - min(SOFT_DEADLINE_MARGIN, timeout / 10)
-        token = _call_budget.set(CallBudget(float(self._flood_wait_max), soft_deadline))
+        budget = CallBudget(float(self._flood_wait_max), soft_deadline)
+        token = _call_budget.set(budget)
         try:
             async with asyncio.timeout_at(deadline):
                 yield
+        except TimeoutError:
+            if not budget.send_issued:
+                raise
+            raise SendUnconfirmed(f"Вызов не уложился в TOOL_TIMEOUT={timeout:g} с") from None
         finally:
             _call_budget.reset(token)
 
@@ -480,10 +485,24 @@ class TelegramGateway:
         return sum(result.pts_count for result in affected)
 
     async def send(self, entity: Any, text: str, entities: list[Any], *, reply_to: int | None = None) -> Any:
-        sent = await self._run(
-            "send_message",
-            lambda: self._client.send_message(entity, text, formatting_entities=entities, reply_to=reply_to),
-        )
+        budget = _call_budget.get() or CallBudget(float(self._flood_wait_max))
+
+        async def request() -> Any:
+            budget.send_issued = True
+            try:
+                return await self._client.send_message(entity, text, formatting_entities=entities, reply_to=reply_to)
+            except errors.FloodError:
+                budget.send_issued = False
+                raise
+
+        try:
+            sent = await self._run("send_message", request)
+        except RequestTimeout as exc:
+            raise SendUnconfirmed(f"Telegram не ответил за {exc.seconds:g} с") from None
+        except TelegramUnavailable:
+            if not budget.send_issued:
+                raise
+            raise SendUnconfirmed("Связь с Telegram прервалась") from None
         if sent is None:
             raise SendUnconfirmed()
         return sent
