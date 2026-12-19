@@ -1,4 +1,5 @@
 import base64
+import io
 import json
 import logging
 from typing import Any
@@ -19,12 +20,22 @@ from conftest import (
     document,
     make_harness,
     make_message,
+    make_pdf,
     photo_media,
 )
 from mcp.server.mcpserver.exceptions import ToolError
+from pypdf import PdfReader, PdfWriter
 from telethon.tl import types
 
-from tg_mcp.media import pick_photo_size, smallest_photo_bytes
+from tg_mcp.media import (
+    PdfError,
+    PdfText,
+    extract_pdf_text,
+    fix_surrogates,
+    is_text_document,
+    pick_photo_size,
+    smallest_photo_bytes,
+)
 
 
 def media_harness(media: Any, *, files: dict[int, bytes] | None = None, **env: Any) -> Harness:
@@ -184,3 +195,179 @@ async def test_media_log_has_kind_and_size_but_no_bytes(caplog: pytest.LogCaptur
     assert f"tool=get_media chat_id={DEV_ID} message_id=1 kind=photo bytes={len(JPEG)}" in caplog.text
     assert content[1].data not in caplog.text
     assert "fake-jpeg" not in caplog.text
+
+
+def merged_pdf(*texts: str) -> bytes:
+    writer = PdfWriter()
+    for text in texts:
+        writer.append(PdfReader(io.BytesIO(make_pdf(text))))
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def encrypted_pdf(user_password: str) -> bytes:
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_pdf("Locked text"))))
+    writer.encrypt(user_password=user_password, owner_password="owner", algorithm="RC4-128")
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+async def test_text_file_is_decoded_with_broken_bytes_replaced() -> None:
+    doc = document(types.DocumentAttributeFilename(file_name="notes.log"), size=13)
+    data = await media_harness(doc, files={1: "привет ".encode() + b"\xff"}).call(
+        "get_media", chat_id=DEV_ID, message_id=1
+    )
+    assert (data["type"], data["text"], data["truncated"]) == ("text", "привет \ufffd", False)
+
+
+async def test_text_mime_without_known_extension_is_text() -> None:
+    doc = document(types.DocumentAttributeFilename(file_name="Makefile"), mime="text/x-makefile")
+    assert (await media_harness(doc, files={1: b"all:"}).call("get_media", chat_id=DEV_ID, message_id=1))[
+        "text"
+    ] == "all:"
+
+
+async def test_long_text_is_cut_to_response_budget() -> None:
+    doc = document(types.DocumentAttributeFilename(file_name="big.txt"), mime="text/plain")
+    h = media_harness(doc, files={1: b"x" * 20_000}, MAX_RESPONSE_CHARS=5000, MAX_TEXT_CHARS=1000)
+    raw = await h.raw("get_media", chat_id=DEV_ID, message_id=1)
+    data = json.loads(raw)
+    assert len(raw) <= 5000
+    assert (data["truncated"], data["text_length"]) == (True, 20_000)
+
+
+async def test_pdf_text_and_page_count() -> None:
+    data = await media_harness(PDF, files={1: make_pdf("Hello PDF")}).call("get_media", chat_id=DEV_ID, message_id=1)
+    assert data["type"] == "pdf"
+    assert "Hello PDF" in data["text"]
+    assert (data["pages"], data["truncated"]) == (1, False)
+
+
+async def test_pdf_without_text_layer_says_so() -> None:
+    data = await media_harness(PDF, files={1: make_pdf("")}).call("get_media", chat_id=DEV_ID, message_id=1)
+    assert data["text"] == ""
+    assert "текстового слоя" in data["note"]
+
+
+async def test_broken_pdf_is_a_clear_error() -> None:
+    with pytest.raises(ToolError, match="PDF"):
+        await media_harness(PDF, files={1: b"%PDF-1.4 garbage"}).call("get_media", chat_id=DEV_ID, message_id=1)
+
+
+async def test_text_file_answer_fields() -> None:
+    doc = document(types.DocumentAttributeFilename(file_name="Notes.TXT"))
+    h = media_harness(doc, files={1: b"hi"})
+    data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert data["chat"]["id"] == DEV_ID
+    assert {k: v for k, v in data.items() if k != "chat"} == {
+        "message_id": 1,
+        "type": "text",
+        "file_name": "Notes.TXT",
+        "text": "hi",
+        "truncated": False,
+    }
+    assert ("download_media", {"peer": DEV_ID, "msg_id": 1, "thumb": None}) in h.client.calls
+    assert h.client.forbidden_calls() == []
+
+
+async def test_pdf_is_recognised_by_extension() -> None:
+    doc = document(types.DocumentAttributeFilename(file_name="SCAN.PDF"))
+    data = await media_harness(doc, files={1: make_pdf("Hello PDF")}).call("get_media", chat_id=DEV_ID, message_id=1)
+    assert (data["type"], data["file_name"], data["text"]) == ("pdf", "SCAN.PDF", "Hello PDF")
+    assert "note" not in data
+
+
+@pytest.mark.parametrize(
+    "media",
+    [PDF, document(types.DocumentAttributeFilename(file_name="notes.txt"), mime="text/plain", size=2048)],
+)
+async def test_document_over_limit_is_refused_without_download(media: Any) -> None:
+    h = media_harness(media, files={1: b"x"}, MEDIA_MAX_BYTES=1000)
+    with pytest.raises(ToolError, match="Файл 2048 байт больше MEDIA_MAX_BYTES=1000"):
+        await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert "download_media" not in h.client.call_names()
+
+
+async def test_text_budget_counts_json_escapes() -> None:
+    doc = document(types.DocumentAttributeFilename(file_name="quotes.csv"))
+    h = media_harness(doc, files={1: b'"\n' * 10_000}, MAX_RESPONSE_CHARS=5000, MAX_TEXT_CHARS=1000)
+    raw = await h.raw("get_media", chat_id=DEV_ID, message_id=1)
+    data = json.loads(raw)
+    assert 3000 < len(raw) <= 5000
+    assert (data["truncated"], data["text_length"]) == (True, 20_000)
+    assert data["text"].startswith('"\n"')
+
+
+async def test_long_pdf_is_cut_to_response_budget() -> None:
+    h = media_harness(PDF, files={1: make_pdf("x" * 20_000)}, MAX_RESPONSE_CHARS=5000, MAX_TEXT_CHARS=1000)
+    raw = await h.raw("get_media", chat_id=DEV_ID, message_id=1)
+    data = json.loads(raw)
+    assert 3000 < len(raw) <= 5000
+    assert (data["truncated"], data["pages"]) == (True, 1)
+    assert "text_length" not in data
+
+
+async def test_password_protected_pdf_is_a_clear_error() -> None:
+    with pytest.raises(ToolError, match="защищён паролем"):
+        await media_harness(PDF, files={1: encrypted_pdf("secret")}).call("get_media", chat_id=DEV_ID, message_id=1)
+
+
+async def test_file_log_has_kind_bytes_and_pages_but_no_text_or_name(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    pdf = make_pdf("Hello PDF")
+    await media_harness(PDF, files={1: pdf}).call("get_media", chat_id=DEV_ID, message_id=1)
+    assert f"tool=get_media chat_id={DEV_ID} message_id=1 kind=pdf bytes={len(pdf)} pages=1 " in caplog.text
+    assert "Hello PDF" not in caplog.text
+    assert "report.pdf" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("mime", "name", "expected"),
+    [
+        ("text/plain", None, True),
+        ("TEXT/CSV", "data.bin", True),
+        (None, "README.MD", True),
+        ("application/octet-stream", "data.json", True),
+        ("application/octet-stream", "server.log", True),
+        ("application/octet-stream", "table.csv", True),
+        ("application/json", "data.bin", False),
+        ("application/pdf", "report.pdf", False),
+        (None, None, False),
+    ],
+)
+def test_is_text_document(mime: str | None, name: str | None, expected: bool) -> None:
+    assert is_text_document(mime, name) is expected
+
+
+def test_pdf_pages_are_joined_and_empty_pages_skipped() -> None:
+    assert extract_pdf_text(merged_pdf("one", "", "three"), 100) == PdfText("one\n\nthree", 3, False)
+
+
+def test_pdf_extraction_stops_at_max_chars() -> None:
+    assert extract_pdf_text(make_pdf("Hello PDF"), 9) == PdfText("Hello PDF", 1, False)
+    assert extract_pdf_text(make_pdf("Hello PDF"), 5) == PdfText("Hello", 1, True)
+    assert extract_pdf_text(merged_pdf("one", "two", "three"), 3) == PdfText("one", 3, True)
+
+
+def test_pdf_with_user_password_is_pdf_error() -> None:
+    with pytest.raises(PdfError):
+        extract_pdf_text(encrypted_pdf("secret"), 100)
+
+
+def test_pdf_with_only_owner_password_is_read() -> None:
+    assert extract_pdf_text(encrypted_pdf(""), 100) == PdfText("Locked text", 1, False)
+
+
+def test_any_pdf_parser_failure_is_pdf_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken_reader(*args: Any, **kwargs: Any) -> Any:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("pypdf.PdfReader", broken_reader)
+    with pytest.raises(PdfError):
+        extract_pdf_text(make_pdf("Hello PDF"), 100)
+
+
+def test_fix_surrogates() -> None:
+    assert fix_surrogates("a\ud83d\ude00b\ud800c") == "a\U0001f600b\ufffdc"

@@ -1,3 +1,4 @@
+import asyncio
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import Image, MCPServer
@@ -6,8 +7,17 @@ from pydantic import Field
 from telethon.tl import types
 
 from tg_mcp.config import Settings
-from tg_mcp.limits import to_json
-from tg_mcp.media import pick_photo_size, smallest_photo_bytes
+from tg_mcp.limits import Budget, to_json
+from tg_mcp.media import (
+    PdfError,
+    cut_to_json_chars,
+    decode_text,
+    extract_pdf_text,
+    is_pdf_document,
+    is_text_document,
+    pick_photo_size,
+    smallest_photo_bytes,
+)
 from tg_mcp.serializers import chat_ref, media_info
 from tg_mcp.telegram import TelegramGateway
 from tg_mcp.tool_runtime import CHAT_ID_HELP, READ_ONLY, check_message_id, execute
@@ -15,6 +25,8 @@ from tg_mcp.tool_runtime import CHAT_ID_HELP, READ_ONLY, check_message_id, execu
 IMAGE_FORMATS = {"image/jpeg": "jpeg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
 MESSAGE_ID_HELP = "id сообщения с вложением из get_messages или search_messages"
 UNSUPPORTED = "Тип медиа {kind} не поддерживается: доступны фото, голосовые, кружки, PDF и текстовые файлы"
+PDF_ERROR = "Не удалось прочитать PDF: файл повреждён или защищён паролем"
+NO_TEXT_LAYER = "в PDF нет текстового слоя (скан): текст извлечь нельзя"
 
 Fetched = tuple[bytes, str, dict[str, Any]]
 
@@ -24,6 +36,14 @@ def _image_size(document: types.Document) -> dict[str, Any]:
         if isinstance(attr, types.DocumentAttributeImageSize):
             return {"width": attr.w, "height": attr.h}
     return {"width": None, "height": None}
+
+
+def _file_type(document: types.Document, file_name: str | None) -> str | None:
+    if is_pdf_document(document.mime_type, file_name):
+        return "pdf"
+    if is_text_document(document.mime_type, file_name):
+        return "text"
+    return None
 
 
 def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings) -> None:
@@ -62,6 +82,54 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
         data = await gateway.download(message, thumb=size.type)
         return data, "jpeg", {"mime_type": document.mime_type, "width": size.w, "height": size.h, "preview": True}
 
+    def text_room(meta: dict[str, Any]) -> int:
+        budget = Budget(settings.max_response_chars)
+        budget.take({**meta, "text": "", "truncated": True})
+        return budget.remaining
+
+    def fit_text(meta: dict[str, Any], text: str) -> tuple[str, bool]:
+        cut = cut_to_json_chars(text, text_room(meta))
+        return cut, len(cut) < len(text)
+
+    def text_file(meta: dict[str, Any], data: bytes) -> dict[str, Any]:
+        full = decode_text(data)
+        text, cut = fit_text({**meta, "text_length": len(full)}, full)
+        answer = {**meta, "text": text, "truncated": cut}
+        if cut:
+            answer["text_length"] = len(full)
+        return answer
+
+    async def pdf_file(meta: dict[str, Any], data: bytes, fields: dict[str, Any]) -> dict[str, Any]:
+        try:
+            pdf = await asyncio.to_thread(extract_pdf_text, data, text_room(meta))
+        except PdfError:
+            raise ToolError(PDF_ERROR) from None
+        fields["pages"] = pdf.pages
+        text, cut = fit_text({**meta, "pages": pdf.pages}, pdf.text)
+        answer = {**meta, "text": text, "truncated": pdf.truncated or cut, "pages": pdf.pages}
+        if not pdf.text:
+            answer["note"] = NO_TEXT_LAYER
+        return answer
+
+    async def document_file(
+        entity: Any, message: Any, document: types.Document, info: dict[str, Any], fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        file_type = _file_type(document, info.get("file_name"))
+        if file_type is None:
+            raise ToolError(UNSUPPORTED.format(kind=info["type"]))
+        fields["kind"] = file_type
+        data = await download_file(message, document)
+        fields["bytes"] = len(data)
+        meta = {
+            "chat": chat_ref(entity),
+            "message_id": message.id,
+            "type": file_type,
+            "file_name": info.get("file_name"),
+        }
+        if file_type == "pdf":
+            return await pdf_file(meta, data, fields)
+        return text_file(meta, data)
+
     async def get_media(
         chat_id: Annotated[int, Field(description=CHAT_ID_HELP)],
         message_id: Annotated[int, Field(description=MESSAGE_ID_HELP)],
@@ -81,6 +149,8 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
                 data, image_format, details = await photo(message)
             elif isinstance(document, types.Document) and kind != "sticker" and document.mime_type in IMAGE_FORMATS:
                 data, image_format, details = await image_document(message, document)
+            elif isinstance(document, types.Document) and kind == "document":
+                return [to_json(await document_file(entity, message, document, info, fields))], 1
             else:
                 raise ToolError(UNSUPPORTED.format(kind=kind))
             fields["bytes"] = len(data)
@@ -97,6 +167,10 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             "одно изображение за вызов. Фото - наибольший вариант, который хранит Telegram, "
             f"не больше {image_limit} байт. Картинка, отправленная файлом (jpeg, png, gif, webp), - оригинал, "
             "если он не больше этого предела, иначе превью Telegram (preview: true). "
+            "PDF - извлечённый текст и число страниц (pages); у скана без текстового слоя text пустой и есть note. "
+            "Текстовые файлы (text/*, .txt, .md, .csv, .json, .log) - текст в UTF-8, битые байты заменены. "
+            "Длинный текст обрезается по пределу ответа (truncated: true, у текстового файла text_length - "
+            f"полная длина). Файлы больше {file_limit} байт не скачиваются. "
             "Остальные типы медиа пока не поддерживаются."
         ),
         annotations=READ_ONLY,

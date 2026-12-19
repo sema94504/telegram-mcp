@@ -9,6 +9,7 @@ dependencies = [
     "telethon>=1.46,<2",
     "starlette>=0.48",
     "uvicorn>=0.31",
+    "pypdf>=7",
 ]
 
 [dependency-groups]

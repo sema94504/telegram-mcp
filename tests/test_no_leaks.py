@@ -14,20 +14,26 @@ from conftest import (
     SESSION,
     FakeChat,
     FakeTelegramClient,
+    document,
     forum_chat,
     http_client,
     make_harness,
     make_message,
+    make_pdf,
     make_settings,
     rpc,
 )
 from mcp.server.mcpserver.exceptions import ToolError
+from telethon.tl import types
 
-from tg_mcp.logging_setup import QUIET_LOGGERS, RedactingFormatter, setup_logging
+from tg_mcp.logging_setup import MUTED_LOGGERS, QUIET_LOGGERS, RedactingFormatter, setup_logging
 
 MESSAGE_TEXT = "Совершенно-секретный-текст-сообщения-4242"
 QUERY = "секретный-поисковый-запрос-9393"
 DESCRIPTION = "Секретное-описание-чата-7171"
+FILE_TEXT = "секретное-содержимое-файла-5151"
+PDF_TEXT = "secret-file-content-5151"
+FILE_NAME = "секретное-имя-файла-6161"
 
 
 def leaky_client() -> FakeTelegramClient:
@@ -44,7 +50,7 @@ def leaky_client() -> FakeTelegramClient:
 @pytest.fixture
 def restore_logging() -> Iterator[None]:
     root = logging.getLogger()
-    saved = {name: logging.getLogger(name).level for name in ("", *QUIET_LOGGERS)}
+    saved = {name: logging.getLogger(name).level for name in ("", *QUIET_LOGGERS, *MUTED_LOGGERS)}
     saved_handlers = list(root.handlers)
     yield
     for name, level in saved.items():
@@ -63,7 +69,7 @@ def debug_logging(restore_logging: None) -> None:
 
 
 def assert_clean(text: str) -> None:
-    for secret in (MESSAGE_TEXT, QUERY, DESCRIPTION, SESSION, SECRET, API_HASH):
+    for secret in (MESSAGE_TEXT, QUERY, DESCRIPTION, FILE_TEXT, PDF_TEXT, FILE_NAME, SESSION, SECRET, API_HASH):
         assert secret not in text
 
 
@@ -103,6 +109,31 @@ async def test_forum_tools_do_not_log_queries(debug_logging: None, caplog: pytes
     assert "tool=list_topics" in caplog.text
     assert "thread_id=501" in caplog.text
     assert "sender not resolved" in caplog.text
+    assert_clean(caplog.text)
+
+
+async def test_media_files_do_not_log_contents_or_names(debug_logging: None, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    text_file = document(types.DocumentAttributeFilename(file_name=f"{FILE_NAME}.txt"))
+    pdf_file = document(types.DocumentAttributeFilename(file_name=f"{FILE_NAME}.pdf"), mime="application/pdf")
+    chat = FakeChat(
+        DEV,
+        [
+            make_message(DEV, 1, media=text_file),
+            make_message(DEV, 2, media=pdf_file),
+            make_message(DEV, 3, media=pdf_file),
+        ],
+        files={1: FILE_TEXT.encode(), 2: make_pdf(PDF_TEXT), 3: f"%PDF-1.4 {PDF_TEXT}".encode()},
+    )
+    harness = make_harness(FakeTelegramClient([chat]))
+    assert (await harness.call("get_media", chat_id=DEV_ID, message_id=1))["text"] == FILE_TEXT
+    assert PDF_TEXT in (await harness.call("get_media", chat_id=DEV_ID, message_id=2))["text"]
+    with pytest.raises(ToolError, match="Не удалось прочитать PDF"):
+        await harness.call("get_media", chat_id=DEV_ID, message_id=3)
+
+    assert "kind=text" in caplog.text
+    assert "pages=1" in caplog.text
+    assert "pypdf" not in caplog.text
     assert_clean(caplog.text)
 
 
