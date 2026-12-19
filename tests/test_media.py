@@ -593,11 +593,45 @@ async def test_transcription_without_premium_is_a_clear_error() -> None:
         await h.call("get_media", chat_id=DEV_ID, message_id=1)
 
 
-async def test_transcription_error_code_is_reported() -> None:
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (errors.BadRequestError(None, "TRANSCRIPTION_FAILED"), "TRANSCRIPTION_FAILED"),
+        (errors.BadRequestError(None, "MSG_VOICE_TOO_LONG"), "MSG_VOICE_TOO_LONG"),
+        (errors.MsgIdInvalidError(request=None), "MsgIdInvalidError"),
+    ],
+)
+async def test_failed_transcription_is_a_neutral_error_with_the_code(error: Exception, code: str) -> None:
     h = media_harness(VOICE)
-    h.client.op_errors["TranscribeAudioRequest"] = errors.BadRequestError(None, "TRANSCRIPTION_FAILED")
-    with pytest.raises(ToolError, match="Расшифровка недоступна: Telegram вернул TRANSCRIPTION_FAILED"):
+    h.client.op_errors["TranscribeAudioRequest"] = error
+    with pytest.raises(ToolError, match=f": Telegram не смог расшифровать сообщение: {code}$") as info:
         await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert "Premium" not in str(info.value)
+
+
+SESSION_ERRORS = [
+    errors.AuthKeyUnregisteredError(request=None),
+    errors.SessionRevokedError(request=None),
+    errors.AuthKeyDuplicatedError(request=None),
+    errors.UserDeactivatedBanError(request=None),
+]
+
+
+@pytest.mark.parametrize("error", SESSION_ERRORS, ids=lambda e: type(e).__name__)
+async def test_session_errors_pass_through_transcription(error: Exception) -> None:
+    h = media_harness(VOICE)
+    h.client.op_errors["TranscribeAudioRequest"] = error
+    with pytest.raises(type(error)):
+        await h.gateway.transcribe(DEV, 1)
+
+
+async def test_revoked_session_during_transcription_is_not_a_transcription_error() -> None:
+    h = media_harness(VOICE)
+    h.client.op_errors["TranscribeAudioRequest"] = errors.AuthKeyUnregisteredError(request=None)
+    with pytest.raises(ToolError, match="AuthKeyUnregisteredError") as info:
+        await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert "Premium" not in str(info.value)
+    assert "расшифр" not in str(info.value).lower()
 
 
 async def test_transcription_flood_wait_is_reported() -> None:

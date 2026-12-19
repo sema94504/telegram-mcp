@@ -122,6 +122,11 @@ class TranscriptionUnavailable(GatewayError):
         )
 
 
+class TranscriptionFailed(GatewayError):
+    def __init__(self, code: str) -> None:
+        super().__init__(f"Telegram не смог расшифровать сообщение: {code}")
+
+
 class StartupError(RuntimeError):
     pass
 
@@ -471,8 +476,10 @@ class TelegramGateway:
         request = functions.messages.TranscribeAudioRequest(peer=entity, msg_id=message_id)
         try:
             return await self._run("transcribe_audio", lambda: self._client(request))
-        except errors.RPCError as exc:
+        except errors.PremiumAccountRequiredError as exc:
             raise TranscriptionUnavailable(describe_rpc_error(exc)) from None
+        except errors.BadRequestError as exc:
+            raise TranscriptionFailed(describe_rpc_error(exc)) from None
 
     async def transcribe(self, entity: Any, message_id: int) -> Transcription:
         result = await self._transcribe_once(entity, message_id)
