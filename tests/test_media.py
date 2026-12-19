@@ -46,6 +46,7 @@ from tg_mcp.media import (
     read_pdf,
     smallest_photo_bytes,
 )
+from tg_mcp.telegram import SessionInvalid
 
 
 def media_harness(
@@ -618,17 +619,18 @@ SESSION_ERRORS = [
 
 
 @pytest.mark.parametrize("error", SESSION_ERRORS, ids=lambda e: type(e).__name__)
-async def test_session_errors_pass_through_transcription(error: Exception) -> None:
+async def test_session_errors_in_transcription_mark_the_session_invalid(error: Exception) -> None:
     h = media_harness(VOICE)
     h.client.op_errors["TranscribeAudioRequest"] = error
-    with pytest.raises(type(error)):
+    with pytest.raises(SessionInvalid):
         await h.gateway.transcribe(DEV, 1)
+    assert h.gateway.session_error == type(error).__name__
 
 
 async def test_revoked_session_during_transcription_is_not_a_transcription_error() -> None:
     h = media_harness(VOICE)
     h.client.op_errors["TranscribeAudioRequest"] = errors.AuthKeyUnregisteredError(request=None)
-    with pytest.raises(ToolError, match="AuthKeyUnregisteredError") as info:
+    with pytest.raises(ToolError, match="login.py") as info:
         await h.call("get_media", chat_id=DEV_ID, message_id=1)
     assert "Premium" not in str(info.value)
     assert "расшифр" not in str(info.value).lower()

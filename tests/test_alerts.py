@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import logging
+import urllib.error
 import urllib.request
 
 import pytest
@@ -57,6 +58,16 @@ async def test_alert_failure_is_logged_without_token(caplog: pytest.LogCaptureFi
 
     await Alerter(TOKEN, 42, post=post).session_invalid("x")
     assert "alert failed: OSError" in caplog.text
+    assert TOKEN not in caplog.text
+
+
+@pytest.mark.parametrize("status", [401, 403])
+async def test_alert_http_failure_logs_status(caplog: pytest.LogCaptureFixture, status: int) -> None:
+    async def post(url: str, body: bytes) -> None:
+        raise urllib.error.HTTPError(url, status, f"rejected {url}", None, None)
+
+    await Alerter(TOKEN, 42, post=post).session_invalid("x")
+    assert f"alert failed: HTTPError status={status}" in caplog.text
     assert TOKEN not in caplog.text
 
 

@@ -34,6 +34,18 @@ GLOBAL_SCAN_LIMIT = 1000
 THREAD_SEARCH_LIMIT = 100
 TRANSCRIBE_POLL_INTERVAL = 2.0
 TRANSCRIBE_MAX_WAIT = 10.0
+ALERT_WAIT = 15.0
+
+SESSION_ERRORS = (
+    errors.AuthKeyUnregisteredError,
+    errors.AuthKeyDuplicatedError,
+    errors.AuthKeyInvalidError,
+    errors.AuthKeyPermEmptyError,
+    errors.SessionRevokedError,
+    errors.SessionExpiredError,
+    errors.UserDeactivatedError,
+    errors.UserDeactivatedBanError,
+)
 
 MEDIA_FILTERS: dict[str, type] = {
     "photo": types.InputMessagesFilterPhotos,
@@ -133,6 +145,11 @@ class TranscriptionFailed(GatewayError):
         super().__init__(f"Telegram не смог расшифровать сообщение: {code}")
 
 
+class SessionInvalid(GatewayError):
+    def __init__(self) -> None:
+        super().__init__("Сессия Telegram недействительна: запустите login.py")
+
+
 class StartupError(RuntimeError):
     pass
 
@@ -227,6 +244,7 @@ class TelegramGateway:
         request_timeout: float = REQUEST_TIMEOUT,
         sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
         clock: Callable[[], float] = time.monotonic,
+        on_session_invalid: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._client = client
         self._allowed = allowed_chats
@@ -238,10 +256,17 @@ class TelegramGateway:
         self._clock = clock
         self._dialogs_refreshed_at: float | None = None
         self._self_id: int | None = None
+        self._on_session_invalid = on_session_invalid
+        self._session_error: str | None = None
+        self._alert: asyncio.Task[None] | None = None
 
     @property
     def allowed_chats(self) -> frozenset[int] | None:
         return self._allowed
+
+    @property
+    def session_error(self) -> str | None:
+        return self._session_error
 
     def is_allowed(self, chat_id: int | None) -> bool:
         return self._allowed is None or chat_id in self._allowed
@@ -283,14 +308,15 @@ class TelegramGateway:
         except OSError as exc:
             await self._safe_disconnect()
             raise StartupError(f"Нет связи с Telegram: {exc}") from None
+        except SESSION_ERRORS as exc:
+            await self._mark_session_invalid(type(exc).__name__)
+            return
         except Exception as exc:
             await self._safe_disconnect()
             raise StartupError(f"Не удалось подключиться к Telegram: {type(exc).__name__}") from None
         if not authorized:
-            await self._safe_disconnect()
-            raise StartupError(
-                "Сессия TG_SESSION не авторизована: запустите login.py локально и сохраните новую строку в TG_SESSION"
-            )
+            await self._mark_session_invalid("not_authorized")
+            return
         logger.info("telegram connected")
         try:
             async with asyncio.timeout(self._startup_timeout):
@@ -307,6 +333,34 @@ class TelegramGateway:
                 await self._client.disconnect()
         except Exception as exc:
             logger.warning("telegram disconnect failed: %s", type(exc).__name__)
+
+    async def _mark_session_invalid(self, reason: str) -> None:
+        if self._session_error is not None:
+            return
+        self._session_error = reason
+        logger.error("telegram session invalid: %s", reason)
+        if self._on_session_invalid is not None:
+            self._alert = asyncio.create_task(self._notify(self._on_session_invalid, reason))
+        await self._safe_disconnect()
+        if self._alert is not None:
+            await asyncio.wait({self._alert}, timeout=self._alert_wait())
+
+    @staticmethod
+    async def _notify(callback: Callable[[str], Awaitable[None]], reason: str) -> None:
+        try:
+            await callback(reason)
+        except Exception as exc:
+            logger.warning("session invalid alert failed: %s", type(exc).__name__)
+
+    def _alert_wait(self) -> float:
+        deadline = self.soft_deadline().when()
+        if deadline is None:
+            return ALERT_WAIT
+        return max(0.0, min(ALERT_WAIT, deadline - asyncio.get_running_loop().time()))
+
+    def _check_session(self) -> None:
+        if self._session_error is not None:
+            raise SessionInvalid()
 
     async def _ensure_connected(self) -> None:
         if self._client.is_connected():
@@ -349,13 +403,28 @@ class TelegramGateway:
         if timeout is None:
             timeout = self._request_timeout * (DIALOG_SCAN_TIMEOUT_FACTOR if scan else 1)
         retried = False
+        self._check_session()
         while True:
-            async with self._semaphore:
-                await self._ensure_connected()
-                try:
-                    return await self._attempt(op, factory, timeout)
-                except errors.FloodError as exc:
-                    seconds = self._flood_seconds(exc)
+            try:
+                async with self._semaphore:
+                    self._check_session()
+                    try:
+                        await self._ensure_connected()
+                        return await self._attempt(op, factory, timeout)
+                    except errors.FloodError as exc:
+                        seconds = self._flood_seconds(exc)
+            except SESSION_ERRORS as exc:
+                await self._mark_session_invalid(type(exc).__name__)
+                raise SessionInvalid() from None
+            except TelegramUnavailable:
+                if self._session_error is None:
+                    raise
+                raise SessionInvalid() from None
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if self._session_error is None or (task is not None and task.cancelling()):
+                    raise
+                raise SessionInvalid() from None
             if retried or not self._can_wait(seconds, budget):
                 logger.warning("flood wait op=%s seconds=%s retried=%s: giving up", op, seconds, retried)
                 raise RateLimited(seconds)

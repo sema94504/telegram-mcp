@@ -370,20 +370,20 @@ def _url_error(request: urllib.request.Request) -> Exception:
     return urllib.error.URLError(f"cannot reach {request.full_url}")
 
 
-@pytest.mark.parametrize(("make_error", "name"), [(_http_error, "HTTPError"), (_url_error, "URLError")])
+@pytest.mark.parametrize(("make_error", "logged"), [(_http_error, "HTTPError status=403"), (_url_error, "URLError")])
 async def test_failed_alert_does_not_log_bot_token_from_url_in_exception(
     debug_logging: None,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     make_error: Callable[[urllib.request.Request], Exception],
-    name: str,
+    logged: str,
 ) -> None:
     def urlopen(request: urllib.request.Request, timeout: float) -> io.BytesIO:
         raise make_error(request)
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     await Alerter(BOT_TOKEN, 42).session_invalid("AuthKeyUnregisteredError")
-    assert f"alert failed: {name}" in caplog.text
+    assert f"alert failed: {logged}" in caplog.text
     assert_clean(caplog.text)
     assert "api.telegram.org" not in caplog.text
 

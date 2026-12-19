@@ -5,6 +5,7 @@ import sys
 
 import uvicorn
 
+from tg_mcp.alerts import build_alerter
 from tg_mcp.app import build_app
 from tg_mcp.config import ConfigError, load_settings
 from tg_mcp.logging_setup import setup_logging
@@ -21,7 +22,13 @@ def main() -> int:
     log = logging.getLogger("tg_mcp")
     try:
         client = create_client(settings)
-        gateway = TelegramGateway(client, allowed_chats=settings.allowed_chats, flood_wait_max=settings.flood_wait_max)
+        alerter = build_alerter(settings)
+        gateway = TelegramGateway(
+            client,
+            allowed_chats=settings.allowed_chats,
+            flood_wait_max=settings.flood_wait_max,
+            on_session_invalid=alerter.session_invalid if alerter else None,
+        )
         app = build_app(settings, gateway)
     except (StartupError, NotImplementedError) as exc:
         log.error("%s", exc)

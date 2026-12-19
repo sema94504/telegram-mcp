@@ -4,7 +4,7 @@ import asyncio
 import copy
 import dataclasses
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -368,6 +368,7 @@ class FakeTelegramClient:
         self.flood: dict[str, list[int | None]] = {}
         self.hang: set[str] = set()
         self.hang_peers: set[int] = set()
+        self.pending: set[asyncio.Future[None]] = set()
         self.peer_errors: dict[int, BaseException] = {}
         self.op_errors: dict[str, BaseException] = {}
         self.cached: set[int] = set(self.chats)
@@ -392,7 +393,12 @@ class FakeTelegramClient:
 
     async def _enter(self, name: str, peer: int | None = None) -> None:
         if name in self.hang or (peer is not None and peer in self.hang_peers):
-            await asyncio.Event().wait()
+            request = asyncio.get_running_loop().create_future()
+            self.pending.add(request)
+            try:
+                await request
+            finally:
+                self.pending.discard(request)
         if peer is not None and peer in self.peer_errors:
             raise self.peer_errors[peer]
         if name in self.op_errors:
@@ -427,6 +433,8 @@ class FakeTelegramClient:
     async def disconnect(self) -> None:
         self._record("disconnect")
         self.connected = False
+        for request in self.pending:
+            request.cancel()
 
     def _dialogs(self) -> list[Any]:
         result = []
@@ -810,6 +818,7 @@ def make_harness(
     *,
     tool_timeout: float | None = None,
     request_timeout: float = 30.0,
+    on_session_invalid: Callable[[str], Awaitable[None]] | None = None,
     **env: Any,
 ) -> Harness:
     settings = make_settings(**env)
@@ -825,6 +834,7 @@ def make_harness(
         sleep=sleep,
         startup_timeout=0.5,
         request_timeout=request_timeout,
+        on_session_invalid=on_session_invalid,
     )
     harness = Harness(settings, client, gateway, sleep)
     harness.mcp = build_mcp(settings, gateway)
@@ -858,12 +868,20 @@ async def run_lifespan(app: Application) -> AsyncIterator[None]:
 
 @asynccontextmanager
 async def http_client(
-    client: FakeTelegramClient | None = None, *, base_url: str = f"http://{HOST}", **env: Any
+    client: FakeTelegramClient | None = None,
+    *,
+    base_url: str = f"http://{HOST}",
+    on_session_invalid: Callable[[str], Awaitable[None]] | None = None,
+    **env: Any,
 ) -> AsyncIterator[tuple[httpx2.AsyncClient, FakeTelegramClient]]:
     settings = make_settings(**env)
     client = client or FakeTelegramClient()
     gateway = TelegramGateway(
-        client, allowed_chats=settings.allowed_chats, flood_wait_max=settings.flood_wait_max, startup_timeout=0.5
+        client,
+        allowed_chats=settings.allowed_chats,
+        flood_wait_max=settings.flood_wait_max,
+        startup_timeout=0.5,
+        on_session_invalid=on_session_invalid,
     )
     app = build_app(settings, gateway)
     async with run_lifespan(app):

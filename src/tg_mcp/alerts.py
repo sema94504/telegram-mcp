@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import urllib.error
 import urllib.request
 from collections.abc import Awaitable, Callable
 
@@ -40,6 +41,9 @@ class Alerter:
             )
             body = json.dumps({"chat_id": self._chat_id, "text": text}).encode()
             await asyncio.wait_for(self._post(self._url, body), self._timeout)
+        except urllib.error.HTTPError as exc:
+            logger.warning("alert failed: %s status=%s", type(exc).__name__, exc.code)
+            return
         except Exception as exc:
             logger.warning("alert failed: %s", type(exc).__name__)
             return

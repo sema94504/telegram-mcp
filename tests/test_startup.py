@@ -1,17 +1,39 @@
 import pytest
-from conftest import FakeTelegramClient, http_client
+from conftest import INITIALIZE, MCP_HEADERS, SECRET, FakeTelegramClient, http_client, rpc
+from telethon import errors
 
 from tg_mcp.config import Settings
 from tg_mcp.telegram import StartupError, create_client
 
 
-async def test_unauthorized_session_fails_startup_without_login() -> None:
-    client = FakeTelegramClient(authorized=False)
-    with pytest.raises(RuntimeError, match="login.py"):
-        async with http_client(client):
-            pass
+async def test_unauthorized_session_starts_degraded_and_alerts_once() -> None:
+    client, alerts = FakeTelegramClient(authorized=False), []
+
+    async def on_invalid(reason: str) -> None:
+        alerts.append(reason)
+
+    async with http_client(client, on_session_invalid=on_invalid) as (http, _):
+        await http.post(f"/mcp/{SECRET}", headers=MCP_HEADERS, json=INITIALIZE)
+        call = rpc("tools/call", {"name": "list_dialogs", "arguments": {}}, request_id=2)
+        body = (await http.post(f"/mcp/{SECRET}", headers=MCP_HEADERS, json=call)).json()
+    assert body["result"]["isError"] is True
+    assert "login.py" in body["result"]["content"][0]["text"]
+    assert alerts == ["not_authorized"]
     assert client.forbidden_calls() == []
     assert "disconnect" in client.call_names()
+    assert "iter_dialogs" not in client.call_names()
+
+
+async def test_duplicated_auth_key_on_connect_starts_degraded() -> None:
+    client, alerts = FakeTelegramClient(), []
+    client.connect_error = errors.AuthKeyDuplicatedError(request=None)
+
+    async def on_invalid(reason: str) -> None:
+        alerts.append(reason)
+
+    async with http_client(client, on_session_invalid=on_invalid):
+        pass
+    assert alerts == ["AuthKeyDuplicatedError"]
 
 
 async def test_connection_error_fails_startup_with_clear_message() -> None:
