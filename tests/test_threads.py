@@ -1,4 +1,5 @@
 import json
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
@@ -111,6 +112,20 @@ async def test_list_topics_respects_response_budget() -> None:
     assert 0 < data["count"] < 100
 
 
+async def test_list_topics_reports_total_and_marks_more_topics_as_truncated(forum: Harness) -> None:
+    first = await forum.call("list_topics", chat_id=FORUM_ID, limit=1)
+    assert ([t["id"] for t in first["topics"]], first["count"], first["total"], first["truncated"]) == (
+        [501],
+        1,
+        2,
+        True,
+    )
+    every = await forum.call("list_topics", chat_id=FORUM_ID)
+    assert (every["count"], every["total"], every["truncated"]) == (2, 2, False)
+    found = await forum.call("list_topics", chat_id=FORUM_ID, query="рел")
+    assert (found["count"], found["total"], found["truncated"]) == (1, 1, False)
+
+
 async def test_get_messages_thread_id_returns_only_topic(forum: Harness) -> None:
     data = await forum.call("get_messages", chat_id=FORUM_ID, thread_id=501)
     assert [m["id"] for m in data["messages"]] == [503, 502]
@@ -162,6 +177,33 @@ async def test_search_inside_topic_respects_dates(forum: Harness) -> None:
     assert message_ids(await forum.call("search_messages", **topic, max_date="2026-12-01T12:03:00+00:00")) == [502]
     assert message_ids(await forum.call("search_messages", **topic, min_date="2026-12-01T12:03:00+00:00")) == [503]
     assert forum.client.call_names().count("SearchRequest") == 2
+    bound = datetime(2026, 12, 1, 12, 3, tzinfo=UTC)
+    assert [(r.min_date, r.max_date) for r in forum.client.requests] == [(None, bound), (bound, None)]
+
+
+async def test_search_inside_topic_without_query_returns_whole_topic(forum: Harness) -> None:
+    data = await forum.call("search_messages", chat_id=FORUM_ID, thread_id=501)
+    assert message_ids(data) == [503, 502]
+    assert data["thread_id"] == 501
+    assert [(r.q, r.top_msg_id) for r in forum.client.requests] == [("", 501)]
+
+
+async def test_search_inside_topic_marks_full_page_below_limit_as_truncated() -> None:
+    chat = forum_chat()
+    chat.messages += [
+        make_message(FORUM, 600 + i, f"релиз 2.{i}", sender=ALICE, minutes=10 + i, reply_to=topic_header(501))
+        for i in range(99)
+    ]
+    harness = make_harness(FakeTelegramClient([chat]))
+    topic = {"query": "релиз", "chat_id": FORUM_ID, "thread_id": 501}
+    data = await harness.call("search_messages", **topic, limit=200)
+    assert data["count"] == 100
+    assert data["truncated"] is True
+    assert "scan_note" in data
+    exact = await harness.call("search_messages", **topic, limit=100)
+    assert exact["count"] == 100
+    assert exact["truncated"] is False
+    assert "scan_note" not in exact
 
 
 async def test_search_inside_topic_filters_unknown_sender_locally(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -207,6 +249,35 @@ async def test_thread_id_must_be_positive(forum: Harness) -> None:
     with pytest.raises(ToolError, match="thread_id"):
         await forum.call("search_messages", query="x", chat_id=FORUM_ID, thread_id=-1)
     assert forum.client.calls == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("get_messages", {"chat_id": FORUM_ID, "thread_id": 2**31}),
+        ("search_messages", {"query": "x", "chat_id": FORUM_ID, "thread_id": 2**40}),
+    ],
+)
+async def test_thread_id_above_int32_is_rejected_without_asking_telegram(forum: Harness, tool: str, args: dict) -> None:
+    with pytest.raises(ToolError, match="thread_id"):
+        await forum.call(tool, **args)
+    assert forum.client.calls == []
+
+
+async def test_largest_thread_id_reaches_telegram(forum: Harness) -> None:
+    data = await forum.call("get_messages", chat_id=FORUM_ID, thread_id=2**31 - 1)
+    assert data["messages"] == []
+    assert data["thread_id"] == 2**31 - 1
+
+
+async def test_search_inside_topic_retries_without_sender_only_when_sender_is_unresolved(forum: Harness) -> None:
+    def broken(request: Any) -> Any:
+        raise ValueError("broken answer")
+
+    forum.client._search = broken
+    with pytest.raises(ToolError, match="Внутренняя ошибка"):
+        await forum.call("search_messages", query="релиз", chat_id=FORUM_ID, thread_id=501, from_user=10)
+    assert forum.client.call_names().count("SearchRequest") == 1
 
 
 async def test_thread_id_on_channel_returns_comments_from_discussion_group(blog: Harness) -> None:

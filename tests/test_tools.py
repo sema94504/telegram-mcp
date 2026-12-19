@@ -1,3 +1,6 @@
+from collections.abc import AsyncIterator
+from typing import Any
+
 import pytest
 from conftest import (
     ALICE,
@@ -337,6 +340,79 @@ async def test_unresolved_sender_in_group_is_filtered_locally(monkeypatch: pytes
     assert capped["truncated"] is True
     assert "scan_note" in capped
     assert client.forbidden_calls() == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "name"),
+    [
+        ("get_messages", {"chat_id": ALICE_ID, "offset_id": 2**31}, "offset_id"),
+        ("get_messages", {"chat_id": ALICE_ID, "around_id": 2**31}, "around_id"),
+        ("search_messages", {"chat_id": DEV_ID, "from_user": 2**63}, "from_user"),
+        ("search_messages", {"chat_id": DEV_ID, "from_user": str(2**63)}, "from_user"),
+    ],
+)
+async def test_oversized_ids_are_rejected_without_asking_telegram(
+    harness: Harness, tool: str, args: dict, name: str
+) -> None:
+    with pytest.raises(ToolError, match=name):
+        await harness.call(tool, **args)
+    assert harness.client.calls == []
+
+
+async def test_largest_ids_are_accepted(harness: Harness) -> None:
+    assert message_ids(await harness.call("get_messages", chat_id=ALICE_ID, offset_id=2**31 - 1)) == [5, 4, 3, 2, 1]
+    assert message_ids(await harness.call("get_messages", chat_id=ALICE_ID, around_id=2**31 - 1, limit=2)) == [5, 4]
+    assert message_ids(await harness.call("search_messages", query="deploy", from_user=2**63 - 1)) == []
+
+
+async def test_search_rejects_min_date_after_max_date(harness: Harness) -> None:
+    with pytest.raises(ToolError, match="min_date"):
+        await harness.call("search_messages", chat_id=DEV_ID, min_date="2026-12-02", max_date="2026-12-01")
+    assert harness.client.calls == []
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "name"),
+    [
+        ("search_messages", {"chat_id": DEV_ID, "max_date": "9999-01-01"}, "max_date"),
+        ("search_messages", {"chat_id": DEV_ID, "max_date": "2038-01-19T03:14:08+00:00"}, "max_date"),
+        ("search_messages", {"chat_id": DEV_ID, "min_date": "1901-12-13T20:45:51+00:00"}, "min_date"),
+        ("get_messages", {"chat_id": ALICE_ID, "since": "2039-01-01"}, "since"),
+        ("get_recent", {"since": "0001-01-01"}, "since"),
+    ],
+)
+async def test_dates_outside_telegram_range_are_rejected(harness: Harness, tool: str, args: dict, name: str) -> None:
+    with pytest.raises(ToolError, match=f"{name}: .*1901-12-13"):
+        await harness.call(tool, **args)
+    assert harness.client.calls == []
+
+
+async def test_dates_at_telegram_range_bounds_are_accepted(harness: Harness) -> None:
+    data = await harness.call(
+        "search_messages",
+        chat_id=DEV_ID,
+        min_date="1901-12-13T20:45:52+00:00",
+        max_date="2038-01-19T06:14:07+03:00",
+    )
+    assert message_ids(data) == [105, 104, 103, 102, 101]
+
+
+class RateOrderedClient(FakeTelegramClient):
+    async def iter_messages(self, entity: Any, limit: int | None = None, **kwargs: Any) -> AsyncIterator[Any]:
+        found = [m async for m in super().iter_messages(entity, limit, **kwargs)]
+        for message in sorted(found, key=lambda m: m.date) if entity is None else found:
+            yield message
+
+
+async def test_global_search_min_date_skips_older_results_without_stopping(monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = make_harness(RateOrderedClient())
+    data = await harness.call("search_messages", query="deploy", min_date="2026-12-01T12:15:00+00:00")
+    assert [(m["chat"]["id"], m["id"]) for m in data["messages"]] == [(NEWS_ID, 302)]
+    monkeypatch.setattr("tg_mcp.telegram.GLOBAL_SCAN_LIMIT", 1)
+    capped = await harness.call("search_messages", query="deploy", from_user=10, min_date="2026-12-01T12:15:00+00:00")
+    assert capped["messages"] == []
+    assert capped["truncated"] is True
+    assert "scan_note" in capped
 
 
 def test_media_filters_cover_design_list() -> None:

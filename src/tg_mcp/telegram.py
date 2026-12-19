@@ -465,14 +465,15 @@ class TelegramGateway:
                 from_user=None if local else from_user,
                 offset_date=max_date,
             ):
-                if min_date is not None and message.date is not None and message.date < min_date:
+                too_old = min_date is not None and message.date is not None and message.date < min_date
+                if too_old and entity is not None:
                     break
                 if local:
                     if scanned >= GLOBAL_SCAN_LIMIT:
                         return result, True
                     scanned += 1
-                    if not sent_by(message, from_user, me):
-                        continue
+                if too_old or (local and not sent_by(message, from_user, me)):
+                    continue
                 result.append(message)
                 if len(result) >= limit:
                     break
@@ -503,8 +504,7 @@ class TelegramGateway:
         max_date: datetime | None,
         media: type | None,
     ) -> tuple[list[Any], bool]:
-        async def fetch(page: int, by_sender: bool) -> list[Any]:
-            sender = await self._client.get_input_entity(from_user) if by_sender else None
+        async def fetch(page: int, sender: Any) -> list[Any]:
             result = await self._client(
                 functions.messages.SearchRequest(
                     peer=entity,
@@ -528,6 +528,15 @@ class TelegramGateway:
                 message._chat = entity
             return list(result.messages)
 
+        async def first_page(page: int) -> list[Any] | None:
+            sender = None
+            if from_user is not None:
+                try:
+                    sender = await self._client.get_input_entity(from_user)
+                except ValueError:
+                    return None
+            return await fetch(page, sender)
+
         def in_range(message: Any) -> bool:
             if message.date is None:
                 return True
@@ -535,19 +544,22 @@ class TelegramGateway:
 
         page = min(limit, THREAD_SEARCH_LIMIT)
         try:
-            found = await self._run("search", lambda: fetch(page, from_user is not None))
-            return [m for m in found if in_range(m)], False
-        except (errors.RpcCallFailError, ValueError) as exc:
-            rpc_fail = isinstance(exc, errors.RpcCallFailError)
-            if from_user is None or (rpc_fail and media is None):
+            fetched = await self._run("search", lambda: first_page(page))
+        except errors.RpcCallFailError:
+            if from_user is None or media is None:
                 raise
-            reason = "RPC_CALL_FAIL with sender and media filter" if rpc_fail else "sender not resolved"
-            logger.warning("telegram op=search: %s, filtering sender locally", reason)
-        scanned = await self._run("search", lambda: fetch(THREAD_SEARCH_LIMIT, False))
+            reason = "RPC_CALL_FAIL with sender and media filter"
+        else:
+            if fetched is not None:
+                found = [m for m in fetched if in_range(m)]
+                return found, len(fetched) >= page and len(found) < limit
+            reason = "sender not resolved"
+        logger.warning("telegram op=search: %s, filtering sender locally", reason)
+        scanned = await self._run("search", lambda: fetch(THREAD_SEARCH_LIMIT, None))
         found = [m for m in scanned if in_range(m) and sent_by(m, from_user, me)][:limit]
         return found, len(scanned) >= THREAD_SEARCH_LIMIT and len(found) < limit
 
-    async def topics(self, entity: Any, limit: int, query: str | None) -> list[TopicInfo]:
+    async def topics(self, entity: Any, limit: int, query: str | None) -> tuple[list[TopicInfo], int, bool]:
         chat_id = utils.get_peer_id(entity)
         if not (isinstance(entity, types.Channel) and entity.forum):
             raise NotForum(chat_id)
@@ -559,11 +571,12 @@ class TelegramGateway:
         except errors.ChannelForumMissingError:
             raise NotForum(chat_id) from None
         dates = {m.id: m.date for m in result.messages}
-        return [
+        topics = [
             TopicInfo(t.id, t.title, t.unread_count, dates.get(t.top_message), bool(t.closed))
             for t in result.topics
             if not isinstance(t, types.ForumTopicDeleted)
         ]
+        return topics, result.count, result.count > len(result.topics)
 
     async def thread(self, entity: Any, thread_id: int) -> ThreadRef:
         if isinstance(entity, types.Channel) and entity.megagroup:

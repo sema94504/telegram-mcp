@@ -310,6 +310,7 @@ class FakeTelegramClient:
         self.peer_errors: dict[int, BaseException] = {}
         self.cached: set[int] = set(self.chats)
         self.filter_from_fails = False
+        self.requests: list[Any] = []
 
     def _record(self, name: str, **kwargs: Any) -> None:
         self.calls.append((name, kwargs))
@@ -483,6 +484,7 @@ class FakeTelegramClient:
     async def __call__(self, request: Any) -> Any:
         name = type(request).__name__
         self._record(name)
+        self.requests.append(request)
         await self._enter(name)
         if isinstance(request, functions.users.GetFullUserRequest):
             chat = self.chats[utils.get_peer_id(request.id)]
@@ -517,11 +519,10 @@ class FakeTelegramClient:
         if not getattr(chat.entity, "forum", False):
             raise errors.ChannelForumMissingError(request=None)
         needle = (request.q or "").casefold()
-        topics = [t for t in chat.topics if needle in (getattr(t, "title", None) or "").casefold()][: request.limit]
+        matching = [t for t in chat.topics if needle in (getattr(t, "title", None) or "").casefold()]
+        topics = matching[: request.limit]
         tops = {t.top_message for t in topics if isinstance(t, types.ForumTopic)}
-        return SimpleNamespace(
-            topics=topics, messages=[m for m in chat.messages if m.id in tops], count=len(chat.topics)
-        )
+        return SimpleNamespace(topics=topics, messages=[m for m in chat.messages if m.id in tops], count=len(matching))
 
     def _search(self, request: functions.messages.SearchRequest) -> Any:
         chat = self.chats[utils.get_peer_id(request.peer)]

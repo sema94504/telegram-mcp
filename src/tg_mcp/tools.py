@@ -1,7 +1,7 @@
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
@@ -58,15 +58,20 @@ CHAT_ID_HELP = "id чата из list_dialogs: пользователь > 0, г�
 AROUND_HELP = "Вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since"
 SENDER_HELP = 'Только сообщения отправителя: "me" - свои, или id пользователя (sender.id)'
 MEDIA_HELP = "Только сообщения с вложением этого типа: round - видеосообщения (кружки), url - со ссылками"
-SENDER_ERROR = 'from_user: ожидается "me" или id пользователя (целое число больше 0)'
+MAX_MESSAGE_ID = 2**31 - 1
+MAX_USER_ID = 2**63 - 1
+UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+FIRST_DATE = UNIX_EPOCH + timedelta(seconds=-(2**31))
+LAST_DATE = UNIX_EPOCH + timedelta(seconds=2**31 - 1)
+SENDER_ERROR = f'from_user: ожидается "me" или id пользователя (целое число от 1 до {MAX_USER_ID})'
 SCAN_NOTE = (
     f"просмотрено {GLOBAL_SCAN_LIMIT} сообщений с фильтром отправителя на стороне сервера tg-mcp; "
     "уточните chat_id, даты или query"
 )
 THREAD_HELP = "для форума - id темы из list_topics; для канала - id поста, вернутся комментарии к нему"
 THREAD_SCAN_NOTE = (
-    f"просмотрено {THREAD_SEARCH_LIMIT} последних подходящих сообщений ветки с фильтром отправителя "
-    "на стороне сервера tg-mcp; уточните query, даты или media_type"
+    f"поиск в ветке за один вызов просматривает не больше {THREAD_SEARCH_LIMIT} последних подходящих сообщений; "
+    "уточните query, даты или media_type"
 )
 MAX_TOPICS = 100
 EPOCH = datetime.min.replace(tzinfo=UTC)
@@ -87,7 +92,13 @@ def parse_since(value: str | None, name: str = "since") -> datetime | None:
         parsed = datetime.fromisoformat(value.strip())
     except ValueError:
         raise ToolError(f"{name}: ожидается дата ISO 8601, например 2026-12-01 или 2026-12-01T10:00:00+03:00") from None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    if not FIRST_DATE <= parsed <= LAST_DATE:
+        raise ToolError(
+            f"{name}: Telegram принимает даты с {FIRST_DATE:%Y-%m-%dT%H:%M:%S} по {LAST_DATE:%Y-%m-%dT%H:%M:%S} UTC"
+        )
+    return parsed
 
 
 def parse_sender(value: int | str | None) -> int | Literal["me"] | None:
@@ -100,14 +111,14 @@ def parse_sender(value: int | str | None) -> int | Literal["me"] | None:
         if not text.isdecimal():
             raise ToolError(SENDER_ERROR)
         value = int(text)
-    if value is not None and value <= 0:
+    if value is not None and not 0 < value <= MAX_USER_ID:
         raise ToolError(SENDER_ERROR)
     return value
 
 
-def check_thread_id(thread_id: int | None) -> None:
-    if thread_id is not None and thread_id < 1:
-        raise ToolError("thread_id должен быть положительным id темы или поста")
+def check_message_id(name: str, value: int | None, *, low: int = 1, what: str = "id сообщения") -> None:
+    if value is not None and not low <= value <= MAX_MESSAGE_ID:
+        raise ToolError(f"{name} должен быть положительным {what}, не больше {MAX_MESSAGE_ID}")
 
 
 def _thread_fields(thread: ThreadRef) -> dict[str, Any]:
@@ -304,11 +315,9 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
 
         async def impl() -> Payload:
             since_dt = parse_since(since)
-            check_thread_id(thread_id)
-            if offset_id is not None and offset_id < 0:
-                raise ToolError("offset_id должен быть положительным id сообщения")
-            if around_id is not None and around_id < 1:
-                raise ToolError("around_id должен быть положительным id сообщения")
+            check_message_id("thread_id", thread_id, what="id темы или поста")
+            check_message_id("offset_id", offset_id, low=0)
+            check_message_id("around_id", around_id)
             if around_id is not None and (offset_id is not None or since_dt is not None):
                 raise ToolError("around_id нельзя сочетать с offset_id и since")
             entity = await gateway.resolve(chat_id)
@@ -360,7 +369,8 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
 
     async def search_messages(
         query: Annotated[
-            str | None, Field(description="Текст для поиска; можно не указывать, если задан хотя бы один фильтр")
+            str | None,
+            Field(description="Текст для поиска; можно не указывать, если задан хотя бы один фильтр или thread_id"),
         ] = None,
         chat_id: Annotated[int | None, Field(description=f"Искать только в этом чате. {CHAT_ID_HELP}")] = None,
         limit: Annotated[int, Field(description=f"Сколько сообщений вернуть, 1..{MAX_LIMIT}")] = 50,
@@ -382,12 +392,15 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 raise ToolError(f"query длиннее {MAX_QUERY_CHARS} символов")
             if thread_id is not None and chat_id is None:
                 raise ToolError("thread_id указывается вместе с chat_id")
-            check_thread_id(thread_id)
+            check_message_id("thread_id", thread_id, what="id темы или поста")
             sender = parse_sender(from_user)
             since = parse_since(min_date, "min_date")
             until = parse_since(max_date, "max_date")
-            if not text and sender is None and since is None and until is None and media_type is None:
-                raise ToolError("query пуст: нужен текст запроса или хотя бы один фильтр")
+            if since is not None and until is not None and since > until:
+                raise ToolError("min_date позже max_date: укажите min_date раньше max_date")
+            filtered = sender is not None or since is not None or until is not None or media_type is not None
+            if not text and not filtered and thread_id is None:
+                raise ToolError("query пуст: нужен текст запроса, хотя бы один фильтр или thread_id")
             if not text and chat_id is None and gateway.allowed_chats is None and media_type is None:
                 raise ToolError("без query укажите chat_id или media_type")
             filters: dict[str, Any] = {
@@ -473,7 +486,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             if len(text) > MAX_QUERY_CHARS:
                 raise ToolError(f"query длиннее {MAX_QUERY_CHARS} символов")
             entity = await gateway.resolve(chat_id)
-            topics = await gateway.topics(entity, effective, text or None)
+            topics, total, more = await gateway.topics(entity, effective, text or None)
             budget = Budget(max_response)
             items = budget.fit(
                 [
@@ -491,8 +504,9 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 "chat": chat_ref(entity),
                 "topics": items,
                 "count": len(items),
+                "total": total,
                 "limit": effective,
-                "truncated": budget.exhausted,
+                "truncated": budget.exhausted or more,
             }
             return payload, len(items)
 
@@ -610,7 +624,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             "Поиск сообщений",
             "Поиск сообщений глобально по всем чатам или в одном чате (chat_id): по тексту query и фильтрам "
             'from_user ("me" - свои сообщения), min_date (включительно), max_date (не включая), media_type. '
-            "query можно не указывать, если задан фильтр; глобально без query - только с media_type. "
+            "query можно не указывать, если задан фильтр или thread_id; глобально без query - только с media_type. "
             'Пример: все мои сообщения в чате - chat_id и from_user="me". '
             "thread_id с chat_id: поиск внутри темы форума или в комментариях к посту канала, "
             f"до {THREAD_SEARCH_LIMIT} результатов.",
@@ -619,7 +633,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             list_topics,
             "Темы форума",
             "Темы форума: id, название, число непрочитанных, дата последнего сообщения, закрыта ли. "
-            f"До {MAX_TOPICS} тем за вызов, query ищет по названию темы. "
+            f"До {MAX_TOPICS} тем за вызов, total - сколько тем всего, query ищет по названию темы. "
             "id темы передай как thread_id в get_messages и search_messages.",
         ),
         (
