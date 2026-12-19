@@ -3,10 +3,11 @@ from typing import Any
 import pytest
 from conftest import ALICE, BASE, DEV, FAMILY, FORUM, NEWS, PUBLIC, PUBLIC_ID, make_message, topic_header
 from telethon import types
+from telethon.extensions import markdown
 from telethon.tl.types import MessageEntityBold, MessageEntityTextUrl
 
 from tg_mcp.limits import to_json
-from tg_mcp.serializers import cut_markdown, message_link, message_to_dict, shrink_message
+from tg_mcp.serializers import cut_markdown, lost_formatting, message_link, message_to_dict, shrink_message
 
 
 def test_text_keeps_hidden_links_and_formatting() -> None:
@@ -142,3 +143,50 @@ def test_outgoing_private_message_without_from_id_has_out_flag_and_no_sender() -
 def test_topic_id_in_forum() -> None:
     assert message_to_dict(make_message(FORUM, 7, "x", reply_to=topic_header(501, reply_to=6)), 4000)["topic_id"] == 501
     assert message_to_dict(make_message(FORUM, 8, "x"), 4000)["topic_id"] == 1
+
+
+ROUND_TRIP = [
+    types.MessageEntityBold(0, 3),
+    types.MessageEntityItalic(0, 3),
+    types.MessageEntityStrike(0, 3),
+    types.MessageEntityCode(0, 3),
+    types.MessageEntityPre(0, 3, ""),
+    types.MessageEntityTextUrl(0, 3, "https://e.x"),
+]
+AUTO_DETECTED = [
+    types.MessageEntityUrl(0, 3),
+    types.MessageEntityMention(0, 3),
+    types.MessageEntityHashtag(0, 3),
+    types.MessageEntityCashtag(0, 3),
+    types.MessageEntityBotCommand(0, 3),
+    types.MessageEntityEmail(0, 3),
+    types.MessageEntityPhone(0, 3),
+    types.MessageEntityBankCard(0, 3),
+]
+
+
+@pytest.mark.parametrize("entity", ROUND_TRIP, ids=lambda e: type(e).__name__)
+def test_markdown_round_trip_keeps_entity_type(entity: Any) -> None:
+    _, parsed = markdown.parse(markdown.unparse("abc def", [entity]))
+    assert [type(e) for e in parsed] == [type(entity)]
+
+
+@pytest.mark.parametrize(
+    ("entities", "lost"),
+    [
+        ([*ROUND_TRIP, types.MessageEntityMentionName(0, 3, 10), *AUTO_DETECTED], []),
+        (
+            [types.MessageEntitySpoiler(0, 1), types.MessageEntityBlockquote(2, 1), types.MessageEntitySpoiler(4, 1)],
+            ["спойлер", "цитата"],
+        ),
+        (
+            [types.MessageEntityUnderline(0, 1), types.MessageEntityCustomEmoji(2, 1, document_id=5)],
+            ["подчёркивание", "кастомные эмодзи"],
+        ),
+        ([types.MessageEntityPre(0, 3, "python")], ["язык блока кода"]),
+        ([types.MessageEntityTonAddress(0, 3)], ["TonAddress"]),
+    ],
+)
+def test_lost_formatting_names_what_markdown_cannot_carry(entities: list[Any], lost: list[str]) -> None:
+    assert lost_formatting(make_message(DEV, 1, "a b c d e f", entities=entities)) == lost
+    assert lost_formatting(make_message(DEV, 1, "без разметки")) == []

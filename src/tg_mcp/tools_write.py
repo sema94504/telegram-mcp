@@ -10,7 +10,7 @@ from telethon.tl import types
 
 from tg_mcp.config import Settings
 from tg_mcp.limits import MAX_DELETE_IDS, MAX_MESSAGE_CHARS
-from tg_mcp.serializers import chat_ref, render_text, write_result
+from tg_mcp.serializers import chat_ref, lost_formatting, render_text, write_result
 from tg_mcp.telegram import TelegramGateway
 from tg_mcp.tool_runtime import CHAT_ID_HELP, Payload, check_message_id, invoke
 
@@ -161,6 +161,12 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             reason = own_message_reason(message, entity)
             if reason is not None:
                 raise ToolError(f"Сообщение {message_id} нельзя изменить: {reason}")
+            lost = lost_formatting(message)
+            if lost:
+                raise ToolError(
+                    f"Сообщение {message_id} нельзя изменить: правка убрала бы форматирование, которое не передаёт "
+                    f"разметка ({', '.join(lost)}). Измените его в клиенте Telegram"
+                )
             if len(render_text(message)) > max_text:
                 raise ToolError(
                     f"Текст сообщения {message_id} длиннее MAX_TEXT_CHARS={max_text}: Claude видел его обрезанным, "
@@ -247,6 +253,8 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             f"text заменяет текст целиком, до {MAX_MESSAGE_CHARS} символов после разбора разметки; "
             "format - как у send_message: чтобы сохранить форматирование, передай текст из get_messages с правками; "
             "текст с text_truncated неполный, им не править. "
+            "Сообщение со спойлером, цитатой, подчёркиванием, кастомными эмодзи или языком у блока кода не правится: "
+            "разметка их не передаёт, и ошибка перечисляет, что правка убрала бы. "
             "Если Telegram уже не даёт править старое сообщение, ошибка содержит его код "
             "(например MessageEditTimeExpiredError). Ответ: edited - id, date и link сообщения.",
             DESTRUCTIVE,

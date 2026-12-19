@@ -481,6 +481,48 @@ async def test_edit_rejects_bad_arguments_without_telegram(full: Harness, args: 
     assert full.client.calls == []
 
 
+MENTIONS = "[Alice](tg://user?id=10), [кто-то](tg://user?id=999), [ник](@nobody) и [сайт](https://e.x)"
+
+
+def stored(harness: Harness, tool: str) -> tuple[str, list[Any]]:
+    if tool == "save_draft":
+        text, entities, _ = harness.client.drafts[ALICE_ID]
+        return text, entities
+    messages = harness.client.chats[ALICE_ID].messages
+    message = messages[-1] if tool == "send_message" else next(m for m in messages if m.id == 2)
+    return message.message, message.entities
+
+
+@pytest.mark.parametrize("tool", ["send_message", "save_draft", "edit_message"])
+async def test_user_link_becomes_mention_and_unresolved_one_is_dropped(full: Harness, tool: str) -> None:
+    extra = {"message_id": 2} if tool == "edit_message" else {}
+    await full.call(tool, chat_id=ALICE_ID, text=MENTIONS, **extra)
+    text, entities = stored(full, tool)
+    assert text == "Alice, кто-то, ник и сайт"
+    mention, link = entities
+    assert mention == types.InputMessageEntityMentionName(0, 5, types.InputUser(10, 101))
+    assert link == types.MessageEntityTextUrl(21, 4, "https://e.x")
+    lookups = [kw["peer"] for name, kw in full.client.calls if name == "get_input_entity"]
+    assert sorted(lookups, key=str) == sorted([10, 999, "@nobody"], key=str)
+    assert full.client.forbidden_calls() == []
+
+
+@pytest.mark.parametrize("fmt", ["markdown", "plain"])
+async def test_edit_refuses_formatting_markdown_would_lose(fmt: str) -> None:
+    entities = [
+        types.MessageEntitySpoiler(0, 6),
+        types.MessageEntityBold(7, 1),
+        types.MessageEntityBlockquote(9, 6),
+        types.MessageEntitySpoiler(16, 1),
+    ]
+    secret = make_message(ALICE, 1, "секрет и цитата x", sender=ME, out=True, entities=entities)
+    harness = make_harness(FakeTelegramClient([FakeChat(ALICE, [secret])]))
+    with pytest.raises(ToolError, match=r"Сообщение 1 нельзя изменить.*\(спойлер, цитата\)"):
+        await harness.call("edit_message", chat_id=ALICE_ID, message_id=1, text="секрет и цитата y", format=fmt)
+    assert harness.client.write_calls() == []
+    assert (secret.message, secret.entities) == ("секрет и цитата x", entities)
+
+
 async def test_edit_refuses_message_whose_text_was_seen_truncated() -> None:
     bold = types.MessageEntityBold(offset=0, length=98)
     long = make_message(ALICE, 1, "я" * 98, sender=ME, out=True, entities=[bold])

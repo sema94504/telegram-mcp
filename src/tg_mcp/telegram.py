@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -35,6 +36,7 @@ THREAD_SEARCH_LIMIT = 100
 TRANSCRIBE_POLL_INTERVAL = 2.0
 TRANSCRIBE_MAX_WAIT = 10.0
 ALERT_WAIT = 15.0
+MENTION_URL = re.compile(r"^@|\+|tg://user\?id=(\d+)")
 
 SESSION_ERRORS = (
     errors.AuthKeyUnregisteredError,
@@ -573,7 +575,27 @@ class TelegramGateway:
         )
         return sum(result.pts_count for result in affected)
 
+    async def _mention(self, span: Any, user: int | str) -> Any | None:
+        try:
+            peer = await self._run("get_input_entity", lambda: self._client.get_input_entity(user))
+            return types.InputMessageEntityMentionName(span.offset, span.length, utils.get_input_user(peer))
+        except (ValueError, TypeError):
+            return None
+
+    async def _with_mentions(self, spans: list[Any]) -> list[Any]:
+        result: list[Any] = []
+        for span in spans:
+            match = MENTION_URL.match(span.url) if isinstance(span, types.MessageEntityTextUrl) else None
+            if match is None:
+                result.append(span)
+                continue
+            mention = await self._mention(span, int(match.group(1)) if match.group(1) else span.url)
+            if mention is not None:
+                result.append(mention)
+        return result
+
     async def send(self, entity: Any, text: str, entities: list[Any], *, reply_to: int | None = None) -> Any:
+        entities = await self._with_mentions(entities)
         budget = _call_budget.get() or CallBudget(float(self._flood_wait_max))
 
         async def request() -> Any:
@@ -601,12 +623,14 @@ class TelegramGateway:
         return sent
 
     async def edit(self, entity: Any, message_id: int, text: str, entities: list[Any]) -> Any:
+        entities = await self._with_mentions(entities)
         return await self._run(
             "edit_message",
             lambda: self._client.edit_message(entity, message_id, text, formatting_entities=entities),
         )
 
     async def save_draft(self, entity: Any, text: str, entities: list[Any], *, reply_to: int | None = None) -> None:
+        entities = await self._with_mentions(entities)
         request = functions.messages.SaveDraftRequest(
             peer=entity,
             message=text,

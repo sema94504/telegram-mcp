@@ -13,6 +13,32 @@ from tg_mcp.limits import to_json
 _CAMEL_RE = re.compile(r"(?<!^)(?=[A-Z])")
 _LINK_RE = re.compile(r"\[[^\]]*\]\([^)\s]+\)")
 
+KEPT_ENTITIES = (
+    types.MessageEntityBold,
+    types.MessageEntityItalic,
+    types.MessageEntityStrike,
+    types.MessageEntityCode,
+    types.MessageEntityPre,
+    types.MessageEntityTextUrl,
+    types.MessageEntityMentionName,
+    types.MessageEntityUrl,
+    types.MessageEntityMention,
+    types.MessageEntityHashtag,
+    types.MessageEntityCashtag,
+    types.MessageEntityBotCommand,
+    types.MessageEntityEmail,
+    types.MessageEntityPhone,
+    types.MessageEntityBankCard,
+)
+LOST_ENTITY_NAMES: dict[type, str] = {
+    types.MessageEntitySpoiler: "спойлер",
+    types.MessageEntityBlockquote: "цитата",
+    types.MessageEntityUnderline: "подчёркивание",
+    types.MessageEntityCustomEmoji: "кастомные эмодзи",
+    types.MessageEntityFormattedDate: "дата",
+}
+CODE_LANGUAGE = "язык блока кода"
+
 
 def _snake(name: str) -> str:
     return _CAMEL_RE.sub("_", name).lower() or "unknown"
@@ -30,6 +56,20 @@ def truncate(text: str, max_chars: int) -> tuple[str, bool]:
 
 def render_text(message: Any) -> str:
     return markdown.unparse(message.message or "", message.entities or [])
+
+
+def lost_formatting(message: Any) -> list[str]:
+    names: list[str] = []
+    for entity in message.entities or []:
+        if isinstance(entity, types.MessageEntityPre) and entity.language:
+            name = CODE_LANGUAGE
+        elif isinstance(entity, KEPT_ENTITIES):
+            continue
+        else:
+            name = LOST_ENTITY_NAMES.get(type(entity), type(entity).__name__.removeprefix("MessageEntity"))
+        if name not in names:
+            names.append(name)
+    return names
 
 
 def cut_markdown(text: str, max_chars: int) -> str:
