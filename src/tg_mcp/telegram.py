@@ -594,6 +594,17 @@ class TelegramGateway:
 
         return await self._run("iter_dialogs", collect, scan=True)
 
+    async def recent_dialogs(self, since: datetime, chat_ids: frozenset[int] | None) -> list[Any]:
+        def wanted(dialog: Any) -> bool:
+            if not self.is_allowed(dialog.id) or (chat_ids is not None and dialog.id not in chat_ids):
+                return False
+            return dialog.date is not None and dialog.date >= since
+
+        async def collect() -> list[Any]:
+            return [d async for d in self._client.iter_dialogs(limit=None) if wanted(d)]
+
+        return await self._run("iter_dialogs", collect, scan=True)
+
     async def unread_messages(self, dialog: Any, limit: int) -> list[Any]:
         min_id = dialog.dialog.read_inbox_max_id
 

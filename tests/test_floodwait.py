@@ -4,10 +4,12 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
-from conftest import ALICE, ALICE_ID, DEV_ID, NEWS_ID, FakeTelegramClient, make_harness
+from conftest import ALICE, ALICE_ID, DEV_ID, FAMILY_ID, NEWS_ID, FakeTelegramClient, make_harness
 from mcp.server.mcpserver.exceptions import ToolError
 
 from tg_mcp.telegram import RequestTimeout, TelegramGateway
+
+SINCE = "2026-12-01T12:05:00+00:00"
 
 
 async def test_short_flood_wait_sleeps_and_retries_once() -> None:
@@ -131,6 +133,33 @@ async def test_get_unread_returns_partial_result_before_tool_timeout() -> None:
     assert "TOOL_TIMEOUT" in data["interrupted"]
 
 
+async def test_get_recent_returns_partial_result_when_flood_budget_is_spent() -> None:
+    harness = make_harness(FLOOD_WAIT_MAX=30)
+    harness.client.flood["iter_messages"] = [20, None, 20]
+    data = await harness.call("get_recent", since=SINCE)
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID]
+    assert data["skipped_chats"] == [
+        {"id": DEV_ID, "title": "Dev", "last_message_date": "2026-12-01T12:14:00+00:00"},
+        {"id": FAMILY_ID, "title": "Family", "last_message_date": "2026-12-01T12:07:00+00:00"},
+        {"id": ALICE_ID, "title": "Alice Smith", "last_message_date": "2026-12-01T12:05:00+00:00"},
+    ]
+    assert data["truncated"] is True
+    assert data["retry_after"] == 20
+    assert "FloodWait" in data["interrupted"]
+    assert harness.sleep.calls == [20]
+
+
+async def test_get_recent_returns_partial_result_before_tool_timeout() -> None:
+    harness = make_harness(tool_timeout=0.3)
+    harness.client.hang_peers.add(DEV_ID)
+    async with asyncio.timeout(5):
+        data = await harness.call("get_recent", since=SINCE)
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID]
+    assert [c["id"] for c in data["skipped_chats"]] == [DEV_ID, FAMILY_ID, ALICE_ID]
+    assert data["truncated"] is True
+    assert "TOOL_TIMEOUT" in data["interrupted"]
+
+
 async def test_walking_all_dialogs_gets_a_longer_timeout_than_one_request() -> None:
     client = FakeTelegramClient()
     client.connected = True
@@ -168,6 +197,16 @@ async def test_get_unread_returns_partial_result_when_connection_is_lost() -> No
     data = await harness.call("get_unread")
     assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID]
     assert [c["id"] for c in data["skipped_chats"]] == [DEV_ID, ALICE_ID]
+    assert data["truncated"] is True
+    assert "Нет связи с Telegram" in data["interrupted"]
+
+
+async def test_get_recent_returns_partial_result_when_connection_is_lost() -> None:
+    harness = make_harness()
+    harness.client.peer_errors[DEV_ID] = ConnectionError("Connection to Telegram failed 3 time(s)")
+    data = await harness.call("get_recent", since=SINCE)
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID]
+    assert [c["id"] for c in data["skipped_chats"]] == [DEV_ID, FAMILY_ID, ALICE_ID]
     assert data["truncated"] is True
     assert "Нет связи с Telegram" in data["interrupted"]
 

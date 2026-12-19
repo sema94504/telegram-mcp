@@ -477,6 +477,75 @@ async def test_get_unread_skips_chat_with_telegram_error_and_goes_on(harness: Ha
     assert "interrupted" not in data
 
 
+async def test_get_recent_returns_messages_since_regardless_of_read_state(harness: Harness) -> None:
+    data = await harness.call("get_recent", since="2026-12-01T12:10:00+00:00")
+    by_chat = {c["chat"]["id"]: [m["id"] for m in c["messages"]] for c in data["chats"]}
+    assert by_chat == {NEWS_ID: [303, 302, 301], DEV_ID: [105, 104, 103, 102, 101]}
+    assert data["truncated"] is False
+    assert data["chats_active"] == 2
+    assert data["chats_returned"] == 2
+    assert data["limit_per_chat"] == 20
+    assert data["since"] == "2026-12-01T12:10:00+00:00"
+    assert all("truncated" not in c for c in data["chats"])
+    assert "skipped_chats" not in data
+    assert "chats_not_found" not in data
+    assert harness.client.forbidden_calls() == []
+
+
+async def test_get_recent_chat_ids_and_limit_per_chat(harness: Harness) -> None:
+    data = await harness.call(
+        "get_recent", since="2026-12-01T12:10:00+00:00", chat_ids=[DEV_ID, ALICE_ID], limit_per_chat=2
+    )
+    assert [c["chat"]["id"] for c in data["chats"]] == [DEV_ID]
+    assert [m["id"] for m in data["chats"][0]["messages"]] == [105, 104]
+    assert data["chats"][0]["truncated"] is True
+    assert data["chats_not_found"] == [ALICE_ID]
+
+
+@pytest.mark.parametrize("since", ["вчера", "", "  "])
+async def test_get_recent_validates_since(harness: Harness, since: str) -> None:
+    with pytest.raises(ToolError, match="since"):
+        await harness.call("get_recent", since=since)
+    assert harness.client.calls == []
+
+
+async def test_get_recent_without_timezone_is_utc_and_empty_chat_ids_means_all(harness: Harness) -> None:
+    data = await harness.call("get_recent", since="2026-12-01T12:10:00", chat_ids=[])
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID, DEV_ID]
+    assert data["since"] == "2026-12-01T12:10:00+00:00"
+
+
+async def test_get_recent_rejects_too_many_chat_ids(harness: Harness) -> None:
+    with pytest.raises(ToolError, match="chat_ids"):
+        await harness.call("get_recent", since="2026-12-01", chat_ids=list(range(1, 202)))
+    assert harness.client.calls == []
+
+
+async def test_get_recent_lists_chats_over_the_cap(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tg_mcp.tools.MAX_UNREAD_CHATS", 1)
+    data = await harness.call("get_recent", since="2026-12-01T12:00:00+00:00")
+    assert data["chats_returned"] == 1
+    assert data["truncated"] is True
+    assert {"id", "title", "last_message_date"} <= set(data["skipped_chats"][0])
+    assert [c["id"] for c in data["skipped_chats"]] == [DEV_ID, FAMILY_ID, ALICE_ID, BOT_ID]
+
+
+async def test_get_recent_skips_chat_with_telegram_error_and_goes_on(harness: Harness) -> None:
+    harness.client.peer_errors[DEV_ID] = errors.ChannelPrivateError(request=None)
+    data = await harness.call("get_recent", since="2026-12-01T12:05:00+00:00")
+    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID, FAMILY_ID, ALICE_ID]
+    assert data["skipped_chats"] == [
+        {
+            "id": DEV_ID,
+            "title": "Dev",
+            "last_message_date": "2026-12-01T12:14:00+00:00",
+            "error": "ChannelPrivateError",
+        }
+    ]
+    assert data["truncated"] is True
+    assert "interrupted" not in data
+
+
 async def test_message_fields_use_resolved_chat_when_message_has_no_chat() -> None:
     message = make_message(FORUM, 7, "в форуме", sender=ALICE)
     message._chat = None

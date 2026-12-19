@@ -95,6 +95,19 @@ async def test_get_unread_only_allowed(limited: Harness) -> None:
     assert NEWS_ID not in fetched
 
 
+async def test_get_recent_only_allowed(limited: Harness) -> None:
+    data = await limited.call("get_recent", since="2026-12-01T12:10:00+00:00")
+    assert [c["chat"]["id"] for c in data["chats"]] == [DEV_ID]
+    fetched = {kw["peer"] for name, kw in limited.client.calls if name == "iter_messages"}
+    assert fetched == {DEV_ID}
+
+
+async def test_get_recent_refuses_foreign_chat_ids_without_touching_telegram(limited: Harness) -> None:
+    with pytest.raises(ToolError, match="ALLOWED_CHATS"):
+        await limited.call("get_recent", since="2026-12-01", chat_ids=[DEV_ID, NEWS_ID])
+    assert limited.client.calls == []
+
+
 async def test_entity_resolving_to_foreign_peer_is_refused() -> None:
     client = FakeTelegramClient()
     client.chats[ALICE_ID].entity = client.chats[FAMILY_ID].entity

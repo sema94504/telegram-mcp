@@ -79,6 +79,7 @@ async def test_tool_calls_do_not_log_texts_queries_or_secrets(
     harness.client.filter_from_fails = True
     await harness.call("search_messages", query=QUERY, chat_id=DEV_ID, from_user="me", media_type="document")
     await harness.call("get_unread")
+    await harness.call("get_recent", since="2026-12-01", chat_ids=[DEV_ID])
     await harness.call("get_chat_info", chat_id=DEV_ID)
     await harness.call("list_dialogs")
     await harness.call("list_dialogs", query=QUERY)
@@ -86,6 +87,7 @@ async def test_tool_calls_do_not_log_texts_queries_or_secrets(
         await harness.call("get_messages", chat_id=DEV_ID, since=MESSAGE_TEXT)
 
     assert "tool=search_messages" in caplog.text
+    assert "tool=get_recent" in caplog.text
     assert f"query_len={len(QUERY)}" in caplog.text
     assert "media_type=document" in caplog.text
     assert "flood wait" in caplog.text

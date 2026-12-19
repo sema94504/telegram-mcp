@@ -186,6 +186,7 @@ async def test_get_unread_lists_chats_that_did_not_fit_the_budget() -> None:
     [
         ("search_messages", {"query": "я"}),
         ("get_unread", {"limit_per_chat": 200}),
+        ("get_recent", {"since": "2026-12-01", "limit_per_chat": 200}),
         ("list_dialogs", {}),
     ],
 )

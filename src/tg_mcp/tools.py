@@ -72,6 +72,8 @@ MAX_TOPICS = 100
 EPOCH = datetime.min.replace(tzinfo=UTC)
 
 Payload = tuple[dict[str, Any], int]
+ChatFetch = Callable[[Any], Awaitable[tuple[list[Any], bool]]]
+DialogFields = Callable[[Any], dict[str, Any]]
 
 INTERRUPTIONS = (RateLimited, RequestTimeout, TelegramUnavailable, TimeoutError)
 
@@ -182,6 +184,62 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
 
     async def run(name: str, fields: dict[str, Any], impl: Callable[[], Awaitable[Payload]]) -> str:
         return await _invoke(name, fields, impl, gateway, timeout)
+
+    async def walk_chats(
+        tool: str,
+        dialogs: list[Any],
+        *,
+        ref: DialogFields,
+        head: DialogFields,
+        fetch: ChatFetch,
+        fields: dict[str, Any],
+    ) -> Payload:
+        refs = [ref(d) for d in dialogs]
+        refs_reserve = min(len(to_json(refs)), max_response // 4)
+        budget = Budget(max_response, reserve=ENVELOPE_RESERVE + refs_reserve + len(to_json(fields)))
+        chats: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        notice: dict[str, Any] = {}
+        returned = 0
+        stop = min(len(dialogs), MAX_UNREAD_CHATS)
+        for index, dialog in enumerate(dialogs[:stop]):
+            try:
+                async with gateway.soft_deadline():
+                    messages, more = await fetch(dialog)
+            except INTERRUPTIONS as exc:
+                notice = _interruption(tool, exc, timeout)
+                stop = index
+                break
+            except errors.RPCError as exc:
+                failed.append({**refs[index], "error": _chat_error(tool, dialog.id, exc)})
+                continue
+            block: dict[str, Any] = {"chat": chat_ref(dialog.entity), **head(dialog), "messages": []}
+            if more:
+                block["truncated"] = True
+            if not budget.take(block):
+                stop = index
+                break
+            block["messages"] = budget.fit([message_to_dict(m, max_text, chat=dialog.entity) for m in messages])
+            if len(block["messages"]) < len(messages):
+                block["truncated"] = True
+            chats.append(block)
+            returned += len(block["messages"])
+            if budget.exhausted:
+                stop = index + 1
+                break
+        payload = {
+            "chats": chats,
+            **fields,
+            "chats_returned": len(chats),
+            "truncated": budget.exhausted or len(chats) < len(dialogs),
+        }
+        skipped = failed + refs[stop:]
+        if skipped:
+            payload["skipped_chats"] = Budget(budget.remaining + refs_reserve, reserve=0).fit(skipped)
+            if len(payload["skipped_chats"]) < len(skipped):
+                payload["skipped_chats_truncated"] = True
+        payload.update(notice)
+        return payload, returned
 
     async def list_dialogs(
         limit: Annotated[int, Field(description=f"Сколько диалогов вернуть, 1..{MAX_LIMIT}")] = 50,
@@ -448,59 +506,64 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
     ) -> str:
         effective = clamp(limit_per_chat)
 
+        async def fetch(dialog: Any) -> tuple[list[Any], bool]:
+            return await gateway.unread_messages(dialog, min(effective, dialog.unread_count)), False
+
         async def impl() -> Payload:
             dialogs = await gateway.unread_dialogs()
-            refs = [{"id": d.id, "title": d.name, "unread_count": d.unread_count} for d in dialogs]
-            refs_reserve = min(len(to_json(refs)), max_response // 4)
-            budget = Budget(max_response, reserve=ENVELOPE_RESERVE + refs_reserve)
-            chats: list[dict[str, Any]] = []
-            failed: list[dict[str, Any]] = []
-            notice: dict[str, Any] = {}
-            returned = 0
-            stop = min(len(dialogs), MAX_UNREAD_CHATS)
-            for index, dialog in enumerate(dialogs[:stop]):
-                try:
-                    async with gateway.soft_deadline():
-                        messages = await gateway.unread_messages(dialog, min(effective, dialog.unread_count))
-                except INTERRUPTIONS as exc:
-                    notice = _interruption("get_unread", exc, timeout)
-                    stop = index
-                    break
-                except errors.RPCError as exc:
-                    failed.append({**refs[index], "error": _chat_error("get_unread", dialog.id, exc)})
-                    continue
-                block: dict[str, Any] = {
-                    "chat": chat_ref(dialog.entity),
-                    "unread_count": dialog.unread_count,
-                    "messages": [],
-                }
-                if not budget.take(block):
-                    stop = index
-                    break
-                block["messages"] = budget.fit([message_to_dict(m, max_text, chat=dialog.entity) for m in messages])
-                if len(block["messages"]) < len(messages):
-                    block["truncated"] = True
-                chats.append(block)
-                returned += len(block["messages"])
-                if budget.exhausted:
-                    stop = index + 1
-                    break
-            payload = {
-                "chats": chats,
-                "chats_with_unread": len(dialogs),
-                "chats_returned": len(chats),
-                "limit_per_chat": effective,
-                "truncated": budget.exhausted or len(chats) < len(dialogs),
-            }
-            skipped = failed + refs[stop:]
-            if skipped:
-                payload["skipped_chats"] = Budget(budget.remaining + refs_reserve, reserve=0).fit(skipped)
-                if len(payload["skipped_chats"]) < len(skipped):
-                    payload["skipped_chats_truncated"] = True
-            payload.update(notice)
-            return payload, returned
+            return await walk_chats(
+                "get_unread",
+                dialogs,
+                ref=lambda d: {"id": d.id, "title": d.name, "unread_count": d.unread_count},
+                head=lambda d: {"unread_count": d.unread_count},
+                fetch=fetch,
+                fields={"chats_with_unread": len(dialogs), "limit_per_chat": effective},
+            )
 
         return await run("get_unread", {"limit_per_chat": effective}, impl)
+
+    async def get_recent(
+        since: Annotated[
+            str, Field(description="С этой даты включительно, ISO 8601 (2026-12-01 или 2026-12-01T10:00:00+03:00)")
+        ],
+        limit_per_chat: Annotated[
+            int, Field(description=f"Сколько последних сообщений вернуть из каждого чата, 1..{MAX_LIMIT}")
+        ] = 20,
+        chat_ids: Annotated[
+            list[int] | None, Field(description=f"Только эти чаты, до {MAX_LIMIT} id из list_dialogs")
+        ] = None,
+    ) -> str:
+        effective = clamp(limit_per_chat)
+        wanted = list(dict.fromkeys(chat_ids or []))
+
+        async def impl() -> Payload:
+            since_dt = parse_since(since)
+            if since_dt is None:
+                raise ToolError("since: укажите дату ISO 8601, например 2026-12-01 или 2026-12-01T10:00:00+03:00")
+            if len(wanted) > MAX_LIMIT:
+                raise ToolError(f"chat_ids: не больше {MAX_LIMIT} чатов за вызов")
+            for chat_id in wanted:
+                gateway.check_allowed(chat_id)
+            dialogs = await gateway.recent_dialogs(since_dt, frozenset(wanted) if wanted else None)
+            found = {d.id for d in dialogs}
+            fields: dict[str, Any] = {"chats_active": len(dialogs), "limit_per_chat": effective, "since": iso(since_dt)}
+            missing = [chat_id for chat_id in wanted if chat_id not in found]
+            if missing:
+                fields["chats_not_found"] = missing
+
+            async def fetch(dialog: Any) -> tuple[list[Any], bool]:
+                return await gateway.history(dialog.entity, effective, since=since_dt)
+
+            return await walk_chats(
+                "get_recent",
+                dialogs,
+                ref=lambda d: {"id": d.id, "title": d.name, "last_message_date": iso(d.date)},
+                head=lambda d: {},
+                fetch=fetch,
+                fields=fields,
+            )
+
+        return await run("get_recent", {"limit_per_chat": effective, "chat_ids": len(wanted) or None}, impl)
 
     async def get_chat_info(chat_id: Annotated[int, Field(description=CHAT_ID_HELP)]) -> str:
         async def impl() -> Payload:
@@ -564,6 +627,14 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             "Непрочитанные",
             "Непрочитанные сообщения по всем чатам (до "
             f"{MAX_UNREAD_CHATS} чатов за вызов). Сообщения не помечаются прочитанными.",
+        ),
+        (
+            get_recent,
+            "Последние сообщения",
+            "Сообщения начиная с даты since по всем чатам, где последнее сообщение не старше since, "
+            "независимо от прочтения; chat_ids ограничивает список чатов. "
+            f"До {MAX_UNREAD_CHATS} чатов за вызов и до limit_per_chat сообщений из чата, от новых к старым. "
+            "Пропущенные чаты - в skipped_chats. Сообщения не помечаются прочитанными.",
         ),
         (
             get_chat_info,
