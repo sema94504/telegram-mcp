@@ -26,7 +26,7 @@ from conftest import (
 from mcp.server.mcpserver.exceptions import ToolError
 from telethon.tl import types
 
-from tg_mcp.logging_setup import MUTED_LOGGERS, QUIET_LOGGERS, RedactingFormatter, setup_logging
+from tg_mcp.logging_setup import QUIET_LOGGERS, RedactingFormatter, setup_logging
 
 MESSAGE_TEXT = "Совершенно-секретный-текст-сообщения-4242"
 QUERY = "секретный-поисковый-запрос-9393"
@@ -50,7 +50,7 @@ def leaky_client() -> FakeTelegramClient:
 @pytest.fixture
 def restore_logging() -> Iterator[None]:
     root = logging.getLogger()
-    saved = {name: logging.getLogger(name).level for name in ("", *QUIET_LOGGERS, *MUTED_LOGGERS)}
+    saved = {name: logging.getLogger(name).level for name in ("", *QUIET_LOGGERS)}
     saved_handlers = list(root.handlers)
     yield
     for name, level in saved.items():
@@ -112,7 +112,9 @@ async def test_forum_tools_do_not_log_queries(debug_logging: None, caplog: pytes
     assert_clean(caplog.text)
 
 
-async def test_media_files_do_not_log_contents_or_names(debug_logging: None, caplog: pytest.LogCaptureFixture) -> None:
+async def test_media_files_do_not_log_contents_or_names(
+    debug_logging: None, caplog: pytest.LogCaptureFixture, capfd: pytest.CaptureFixture[str]
+) -> None:
     caplog.set_level(logging.DEBUG)
     text_file = document(types.DocumentAttributeFilename(file_name=f"{FILE_NAME}.txt"))
     pdf_file = document(types.DocumentAttributeFilename(file_name=f"{FILE_NAME}.pdf"), mime="application/pdf")
@@ -135,6 +137,9 @@ async def test_media_files_do_not_log_contents_or_names(debug_logging: None, cap
     assert "pages=1" in caplog.text
     assert "pypdf" not in caplog.text
     assert_clean(caplog.text)
+    output = capfd.readouterr()
+    assert "EOF marker" not in output.err
+    assert_clean(output.out + output.err)
 
 
 async def test_http_requests_do_not_log_secret_path_or_texts(

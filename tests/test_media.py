@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import logging
+import multiprocessing
 from typing import Any
 
 import pytest
@@ -30,10 +31,12 @@ from telethon.tl import types
 from tg_mcp.media import (
     PdfError,
     PdfText,
+    PdfTimeout,
     extract_pdf_text,
     fix_surrogates,
     is_text_document,
     pick_photo_size,
+    read_pdf,
     smallest_photo_bytes,
 )
 
@@ -367,6 +370,73 @@ def test_any_pdf_parser_failure_is_pdf_error(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr("pypdf.PdfReader", broken_reader)
     with pytest.raises(PdfError):
         extract_pdf_text(make_pdf("Hello PDF"), 100)
+
+
+def test_memory_error_is_not_reported_as_broken_pdf(monkeypatch: pytest.MonkeyPatch) -> None:
+    def exhausted_reader(*args: Any, **kwargs: Any) -> Any:
+        raise MemoryError
+
+    monkeypatch.setattr("pypdf.PdfReader", exhausted_reader)
+    with pytest.raises(MemoryError):
+        extract_pdf_text(make_pdf("Hello PDF"), 100)
+
+
+def test_pdf_extraction_stops_at_page_cap() -> None:
+    assert extract_pdf_text(merged_pdf("one", "two", "three"), 100, max_pages=2) == PdfText("one\n\ntwo", 3, True)
+    assert extract_pdf_text(merged_pdf("one", "two"), 100, max_pages=2) == PdfText("one\n\ntwo", 2, False)
+
+
+async def test_pdf_is_parsed_in_a_child_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    def in_server_process(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("PDF parsed in the server process")
+
+    monkeypatch.setattr("pypdf.PdfReader", in_server_process)
+    data = await media_harness(PDF, files={1: make_pdf("Hello PDF")}).call("get_media", chat_id=DEV_ID, message_id=1)
+    assert (data["text"], data["pages"], data["truncated"]) == ("Hello PDF", 1, False)
+    assert multiprocessing.active_children() == []
+
+
+async def test_hanging_pdf_parse_is_killed_with_a_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tg_mcp.media.PDF_TIMEOUT", 0.01)
+    h = media_harness(PDF, files={1: make_pdf("Hello PDF")})
+    with pytest.raises(ToolError, match="PDF не удалось разобрать за 0.01 с"):
+        await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert multiprocessing.active_children() == []
+
+
+async def test_pdf_parse_out_of_memory_is_a_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tg_mcp.media.PDF_MEMORY_BYTES", 1 << 20)
+    h = media_harness(PDF, files={1: make_pdf("x" * 8_000_000)})
+    with pytest.raises(ToolError, match="PDF не удалось разобрать: превышен предел памяти"):
+        await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert multiprocessing.active_children() == []
+
+
+def test_pdf_timeout_never_exceeds_time_left() -> None:
+    with pytest.raises(PdfTimeout) as caught:
+        read_pdf(make_pdf("Hello PDF"), 100, time_left=0.01)
+    assert caught.value.seconds == 0.01
+    assert multiprocessing.active_children() == []
+
+
+async def test_pdf_parse_gets_time_left_before_soft_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[float | None] = []
+
+    def fake_read_pdf(data: bytes, max_chars: int, time_left: float | None) -> PdfText:
+        seen.append(time_left)
+        return PdfText("Hello PDF", 1, False)
+
+    monkeypatch.setattr("tg_mcp.tools_media.read_pdf", fake_read_pdf)
+    h = media_harness(PDF, files={1: make_pdf("Hello PDF")}, tool_timeout=50.0)
+    assert (await h.call("get_media", chat_id=DEV_ID, message_id=1))["text"] == "Hello PDF"
+    assert seen[0] is not None and 40.0 < seen[0] <= 45.0
+
+
+async def test_pdf_pages_over_cap_are_not_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tg_mcp.media.PDF_MAX_PAGES", 2)
+    h = media_harness(PDF, files={1: merged_pdf("one", "two", "three")})
+    data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert (data["text"], data["pages"], data["truncated"]) == ("one\n\ntwo", 3, True)
 
 
 def test_fix_surrogates() -> None:

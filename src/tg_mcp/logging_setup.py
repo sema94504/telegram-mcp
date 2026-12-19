@@ -5,7 +5,6 @@ import sys
 from collections.abc import Iterable
 
 QUIET_LOGGERS = ("telethon", "mcp", "mcp_types", "httpx2", "sse_starlette", "uvicorn.access")
-MUTED_LOGGERS = ("pypdf",)
 REDACTED = "***"
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
 
@@ -33,5 +32,3 @@ def setup_logging(level: str, secrets: Iterable[str] = ()) -> None:
     quiet_level = max(logging.WARNING, logging.getLevelName(level))
     for name in QUIET_LOGGERS:
         logging.getLogger(name).setLevel(quiet_level)
-    for name in MUTED_LOGGERS:
-        logging.getLogger(name).setLevel(logging.CRITICAL)

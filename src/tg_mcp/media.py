@@ -1,5 +1,16 @@
+import contextlib
 import io
+import itertools
+import json
+import logging
+import math
+import multiprocessing
+import resource
+import threading
+import time
+import warnings
 from dataclasses import dataclass
+from multiprocessing.connection import Connection
 from typing import Any
 
 import pypdf
@@ -9,9 +20,22 @@ from tg_mcp.limits import to_json
 
 PHOTO_SIZES = (types.PhotoSize, types.PhotoSizeProgressive)
 TEXT_EXTENSIONS = (".txt", ".md", ".csv", ".json", ".log")
+PDF_TIMEOUT = 30.0
+PDF_MEMORY_BYTES = 512 * 1024 * 1024
+PDF_MAX_PAGES = 200
 
 
 class PdfError(Exception):
+    pass
+
+
+class PdfTimeout(PdfError):
+    def __init__(self, seconds: float) -> None:
+        super().__init__(seconds)
+        self.seconds = seconds
+
+
+class PdfLimitError(PdfError):
     pass
 
 
@@ -69,21 +93,97 @@ def cut_to_json_chars(text: str, limit: int) -> str:
     return head[:low]
 
 
-def extract_pdf_text(data: bytes, max_chars: int) -> PdfText:
+def extract_pdf_text(data: bytes, max_chars: int, max_pages: int = PDF_MAX_PAGES) -> PdfText:
     try:
         reader = pypdf.PdfReader(io.BytesIO(data))
         if reader.is_encrypted and reader.decrypt("") == pypdf.PasswordType.NOT_DECRYPTED:
             raise PdfError("encrypted")
         pages = len(reader.pages)
         text = ""
-        for number, page in enumerate(reader.pages, start=1):
-            chunk = page.extract_text() or ""
+        for number, page in enumerate(itertools.islice(reader.pages, max_pages), start=1):
+            chunk = (page.extract_text() or "")[: max_chars + 1]
             if chunk.strip():
                 text = f"{text}\n\n{chunk}" if text else chunk
             if len(text) >= max_chars:
                 return PdfText(fix_surrogates(text[:max_chars]), pages, len(text) > max_chars or number < pages)
-        return PdfText(fix_surrogates(text), pages, False)
-    except PdfError:
+        return PdfText(fix_surrogates(text), pages, pages > max_pages)
+    except (PdfError, MemoryError):
         raise
     except Exception as exc:
         raise PdfError(type(exc).__name__) from exc
+
+
+def _set_limit(kind: int, value: int) -> None:
+    hard = resource.getrlimit(kind)[1]
+    if hard != resource.RLIM_INFINITY:
+        value = min(value, hard)
+    resource.setrlimit(kind, (value, value))
+
+
+def _pdf_worker(
+    data_reader: Connection,
+    reply_writer: Connection,
+    max_chars: int,
+    max_pages: int,
+    memory_bytes: int,
+    cpu_seconds: int,
+) -> None:
+    logging.disable(logging.CRITICAL)
+    warnings.simplefilter("ignore")
+    _set_limit(resource.RLIMIT_CORE, 0)
+    _set_limit(resource.RLIMIT_CPU, cpu_seconds)
+    _set_limit(resource.RLIMIT_AS, memory_bytes)
+    try:
+        pdf = extract_pdf_text(data_reader.recv_bytes(), max_chars, max_pages)
+        reply: dict[str, Any] = {"text": pdf.text, "pages": pdf.pages, "truncated": pdf.truncated}
+    except MemoryError:
+        reply = {"error": "memory"}
+    except PdfError:
+        reply = {"error": "pdf"}
+    reply_writer.send_bytes(json.dumps(reply).encode())
+
+
+def _receive(reply_reader: Connection, deadline: float, timeout: float, max_chars: int) -> dict[str, Any]:
+    if reply_reader.poll(max(0.0, deadline - time.monotonic())):
+        try:
+            return json.loads(reply_reader.recv_bytes(12 * max_chars + 1024))
+        except (EOFError, OSError, ValueError):
+            if time.monotonic() < deadline:
+                raise PdfLimitError("worker") from None
+    raise PdfTimeout(timeout)
+
+
+def read_pdf(data: bytes, max_chars: int, time_left: float | None = None) -> PdfText:
+    timeout = PDF_TIMEOUT if time_left is None else max(0.0, min(PDF_TIMEOUT, time_left))
+    context = multiprocessing.get_context("spawn")
+    data_reader, data_writer = context.Pipe(duplex=False)
+    reply_reader, reply_writer = context.Pipe(duplex=False)
+    limits = (PDF_MAX_PAGES, PDF_MEMORY_BYTES, math.ceil(timeout) + 1)
+    worker = context.Process(target=_pdf_worker, args=(data_reader, reply_writer, max_chars, *limits), daemon=True)
+    watchdog = threading.Timer(timeout, worker.kill)
+    watchdog.daemon = True
+    try:
+        worker.start()
+        deadline = time.monotonic() + timeout
+        watchdog.start()
+        data_reader.close()
+        reply_writer.close()
+        with contextlib.suppress(OSError):
+            data_writer.send_bytes(data)
+        data_writer.close()
+        reply = _receive(reply_reader, deadline, timeout, max_chars)
+    finally:
+        watchdog.cancel()
+        if watchdog.is_alive():
+            watchdog.join()
+        for connection in (data_reader, data_writer, reply_reader, reply_writer):
+            connection.close()
+        if worker.pid is not None:
+            worker.kill()
+            worker.join()
+            worker.close()
+    if reply.get("error") == "memory":
+        raise PdfLimitError("memory")
+    if "error" in reply:
+        raise PdfError(reply["error"])
+    return PdfText(reply["text"], reply["pages"], reply["truncated"])

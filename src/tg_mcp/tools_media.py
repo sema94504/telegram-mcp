@@ -9,13 +9,16 @@ from telethon.tl import types
 from tg_mcp.config import Settings
 from tg_mcp.limits import Budget, to_json
 from tg_mcp.media import (
+    PDF_MAX_PAGES,
     PdfError,
+    PdfLimitError,
+    PdfTimeout,
     cut_to_json_chars,
     decode_text,
-    extract_pdf_text,
     is_pdf_document,
     is_text_document,
     pick_photo_size,
+    read_pdf,
     smallest_photo_bytes,
 )
 from tg_mcp.serializers import chat_ref, media_info
@@ -27,6 +30,7 @@ MESSAGE_ID_HELP = "id сообщения с вложением из get_messages
 UNSUPPORTED = "Тип медиа {kind} не поддерживается: доступны фото, голосовые, кружки, PDF и текстовые файлы"
 PDF_ERROR = "Не удалось прочитать PDF: файл повреждён или защищён паролем"
 NO_TEXT_LAYER = "в PDF нет текстового слоя (скан): текст извлечь нельзя"
+PDF_TOO_HEAVY = "PDF не удалось разобрать: превышен предел памяти или процессора для разбора"
 
 Fetched = tuple[bytes, str, dict[str, Any]]
 
@@ -100,8 +104,14 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
         return answer
 
     async def pdf_file(meta: dict[str, Any], data: bytes, fields: dict[str, Any]) -> dict[str, Any]:
+        deadline = gateway.soft_deadline().when()
+        time_left = None if deadline is None else deadline - asyncio.get_running_loop().time()
         try:
-            pdf = await asyncio.to_thread(extract_pdf_text, data, text_room(meta))
+            pdf = await asyncio.to_thread(read_pdf, data, text_room(meta), time_left)
+        except PdfTimeout as exc:
+            raise ToolError(f"PDF не удалось разобрать за {exc.seconds:.3g} с: файл слишком сложный") from None
+        except PdfLimitError:
+            raise ToolError(PDF_TOO_HEAVY) from None
         except PdfError:
             raise ToolError(PDF_ERROR) from None
         fields["pages"] = pdf.pages
@@ -167,7 +177,8 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             "одно изображение за вызов. Фото - наибольший вариант, который хранит Telegram, "
             f"не больше {image_limit} байт. Картинка, отправленная файлом (jpeg, png, gif, webp), - оригинал, "
             "если он не больше этого предела, иначе превью Telegram (preview: true). "
-            "PDF - извлечённый текст и число страниц (pages); у скана без текстового слоя text пустой и есть note. "
+            f"PDF - извлечённый текст (не больше первых {PDF_MAX_PAGES} страниц) и число страниц (pages); "
+            "у скана без текстового слоя text пустой и есть note. "
             "Текстовые файлы (text/*, .txt, .md, .csv, .json, .log) - текст в UTF-8, битые байты заменены. "
             "Длинный текст обрезается по пределу ответа (truncated: true, у текстового файла text_length - "
             f"полная длина). Файлы больше {file_limit} байт не скачиваются. "
