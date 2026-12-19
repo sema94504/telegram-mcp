@@ -144,6 +144,13 @@ def topic_id(message: Any, chat: Any) -> int | None:
     return None
 
 
+def _reply_to(message: Any) -> int | None:
+    reply = getattr(message, "reply_to", None)
+    if isinstance(reply, types.MessageReplyHeader) and reply.forum_topic and reply.reply_to_top_id is None:
+        return None
+    return getattr(reply, "reply_to_msg_id", None)
+
+
 def message_link(message: Any, chat: Any) -> str | None:
     if not isinstance(chat, types.Channel):
         return None
@@ -210,13 +217,12 @@ def message_to_dict(message: Any, max_text_chars: int, *, with_chat: bool = Fals
     full = render_text(message)
     cut = len(full) > max_text_chars
     text = cut_markdown(full, max_text_chars) + "…" if cut else full
-    reply = getattr(message, "reply_to", None)
     item: dict[str, Any] = {
         "id": message.id,
         "date": iso(message.date),
         "sender": person_ref(getattr(message, "sender", None), getattr(message, "sender_id", None)),
         "text": text,
-        "reply_to": getattr(reply, "reply_to_msg_id", None),
+        "reply_to": _reply_to(message),
     }
     if with_chat:
         item["chat"] = chat_ref(chat, getattr(message, "chat_id", None))

@@ -91,8 +91,9 @@ async def test_full_mcp_cycle_on_secret_path() -> None:
         "search_messages",
         "get_unread",
         "get_chat_info",
+        "list_topics",
     }
-    assert len(tools) == 5
+    assert len(tools) == 6
     for tool in tools:
         annotations = tool["annotations"]
         assert annotations["readOnlyHint"] is True

@@ -7,12 +7,14 @@ from conftest import (
     API_HASH,
     DEV,
     DEV_ID,
+    FORUM_ID,
     INITIALIZE,
     MCP_HEADERS,
     SECRET,
     SESSION,
     FakeChat,
     FakeTelegramClient,
+    forum_chat,
     http_client,
     make_harness,
     make_message,
@@ -87,6 +89,18 @@ async def test_tool_calls_do_not_log_texts_queries_or_secrets(
     assert f"query_len={len(QUERY)}" in caplog.text
     assert "media_type=document" in caplog.text
     assert "flood wait" in caplog.text
+    assert_clean(caplog.text)
+
+
+async def test_forum_tools_do_not_log_queries(debug_logging: None, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    harness = make_harness(FakeTelegramClient([forum_chat()]))
+    await harness.call("list_topics", chat_id=FORUM_ID, query=QUERY)
+    await harness.call("search_messages", query=QUERY, chat_id=FORUM_ID, thread_id=501, from_user=77)
+
+    assert "tool=list_topics" in caplog.text
+    assert "thread_id=501" in caplog.text
+    assert "sender not resolved" in caplog.text
     assert_clean(caplog.text)
 
 

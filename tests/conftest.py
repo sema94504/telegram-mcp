@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import json
 from collections.abc import AsyncIterator
@@ -151,6 +152,11 @@ def matches_filter(message: Any, media_filter: Any) -> bool:
     raise AssertionError(f"unsupported filter {kind.__name__}")
 
 
+def in_thread(message: Any, top_id: int) -> bool:
+    reply = getattr(message, "reply_to", None)
+    return reply is not None and (reply.reply_to_top_id or reply.reply_to_msg_id) == top_id
+
+
 @dataclass
 class FakeChat:
     entity: Any
@@ -160,6 +166,7 @@ class FakeChat:
     about: str | None = None
     participants: list[Any] | None = None
     participants_error: Exception | None = None
+    topics: list[Any] = field(default_factory=list)
 
     @property
     def peer_id(self) -> int:
@@ -218,6 +225,45 @@ def default_chats() -> list[FakeChat]:
         ),
         FakeChat(BOT, [make_message(BOT, 401, "/start", sender=ME, minutes=0, out=True)]),
     ]
+
+
+def forum_topic(
+    topic_id: int, title: str, top_message: int, *, unread_count: int = 0, closed: bool = False
+) -> types.ForumTopic:
+    return types.ForumTopic(
+        id=topic_id,
+        date=BASE,
+        peer=utils.get_peer(FORUM),
+        title=title,
+        icon_color=0,
+        top_message=top_message,
+        read_inbox_max_id=0,
+        read_outbox_max_id=0,
+        unread_count=unread_count,
+        unread_mentions_count=0,
+        unread_reactions_count=0,
+        unread_poll_votes_count=0,
+        from_id=utils.get_peer(ME),
+        notify_settings=types.PeerNotifySettings(),
+        closed=closed or None,
+    )
+
+
+def forum_chat() -> FakeChat:
+    def created(title: str) -> types.MessageActionTopicCreate:
+        return types.MessageActionTopicCreate(title=title, icon_color=0)
+
+    return FakeChat(
+        FORUM,
+        [
+            make_message(FORUM, 501, minutes=1, action=created("Релизы")),
+            make_message(FORUM, 502, "релиз 1.0", sender=ALICE, minutes=2, reply_to=topic_header(501)),
+            make_message(FORUM, 503, "релиз 1.1", sender=BOT, minutes=3, reply_to=topic_header(501)),
+            make_message(FORUM, 510, minutes=4, action=created("Флуд")),
+            make_message(FORUM, 511, "оффтоп", sender=ALICE, minutes=5, reply_to=topic_header(510)),
+        ],
+        topics=[forum_topic(501, "Релизы", 503, unread_count=2), forum_topic(510, "Флуд", 511, closed=True)],
+    )
 
 
 class FakeTelegramClient:
@@ -322,10 +368,11 @@ class FakeTelegramClient:
         filter: Any = None,
         from_user: int | str | None = None,
         offset_date: datetime | None = None,
+        reply_to: int | None = None,
     ) -> AsyncIterator[Any]:
         peer = None if entity is None else utils.get_peer_id(entity)
         extra: dict[str, Any] = {"reverse": True} if reverse else {}
-        optional = {"filter": filter, "from_user": from_user, "offset_date": offset_date}
+        optional = {"filter": filter, "from_user": from_user, "offset_date": offset_date, "reply_to": reply_to}
         extra.update({key: value for key, value in optional.items() if value is not None})
         self._record(
             "iter_messages", peer=peer, limit=limit, offset_id=offset_id, min_id=min_id, search=search, **extra
@@ -360,6 +407,8 @@ class FakeTelegramClient:
                 continue
             if offset_date is not None and not msg.date < offset_date:
                 continue
+            if reply_to is not None and not in_thread(msg, reply_to):
+                continue
             if limit is not None and produced >= limit:
                 return
             produced += 1
@@ -369,6 +418,17 @@ class FakeTelegramClient:
         self._record("get_me")
         await self._enter("get_me")
         return ME
+
+    async def get_input_entity(self, peer: int | str) -> Any:
+        self._record("get_input_entity", peer=peer)
+        await self._enter("get_input_entity")
+        if peer == "me":
+            return types.InputPeerSelf()
+        for chat in self.chats.values():
+            for entity in (chat.entity, *(chat.participants or [])):
+                if utils.get_peer_id(entity) == peer:
+                    return utils.get_input_peer(entity)
+        raise ValueError(f"Could not find the input entity for {peer}")
 
     async def get_entity(self, peer: int) -> Any:
         self._record("get_entity", peer=peer)
@@ -405,7 +465,56 @@ class FakeTelegramClient:
             chat = self.chats[-request.chat_id]
             members = SimpleNamespace(participants=list(chat.participants or []))
             return SimpleNamespace(full_chat=SimpleNamespace(about=chat.about, participants=members))
+        if isinstance(request, functions.messages.GetForumTopicsRequest):
+            return self._forum_topics(request)
+        if isinstance(request, functions.messages.SearchRequest):
+            return self._search(request)
         raise AssertionError(f"unexpected request {name}")
+
+    def _forum_topics(self, request: functions.messages.GetForumTopicsRequest) -> Any:
+        chat = self.chats[utils.get_peer_id(request.peer)]
+        if not getattr(chat.entity, "forum", False):
+            raise errors.ChannelForumMissingError(request=None)
+        needle = (request.q or "").casefold()
+        topics = [t for t in chat.topics if needle in (getattr(t, "title", None) or "").casefold()][: request.limit]
+        tops = {t.top_message for t in topics if isinstance(t, types.ForumTopic)}
+        return SimpleNamespace(
+            topics=topics, messages=[m for m in chat.messages if m.id in tops], count=len(chat.topics)
+        )
+
+    def _search(self, request: functions.messages.SearchRequest) -> Any:
+        chat = self.chats[utils.get_peer_id(request.peer)]
+        if isinstance(request.from_id, types.InputPeerSelf):
+            sender = ME.id
+        elif isinstance(request.from_id, types.InputPeerUser):
+            sender = request.from_id.user_id
+        elif request.from_id is not None:
+            raise AssertionError(f"from_id is not an InputPeer: {type(request.from_id).__name__}")
+        else:
+            sender = None
+        media = None if isinstance(request.filter, types.InputMessagesFilterEmpty) else request.filter
+        if sender is not None and media is not None and self.filter_from_fails:
+            raise errors.RpcCallFailError(request=None)
+        found = []
+        for msg in sorted(chat.messages, key=lambda m: (m.date, m.id), reverse=True):
+            if request.top_msg_id is not None and not in_thread(msg, request.top_msg_id):
+                continue
+            if request.q and request.q.lower() not in (getattr(msg, "message", None) or "").lower():
+                continue
+            if media is not None and not matches_filter(msg, media):
+                continue
+            if sender is not None and msg.sender_id != sender:
+                continue
+            found.append(msg)
+        found = found[: request.limit]
+        users = {m._sender.id: m._sender for m in found if isinstance(m._sender, types.User)}
+        copies = []
+        for msg in found:
+            clone = copy.copy(msg)
+            clone._sender = None
+            clone._chat = None
+            copies.append(clone)
+        return SimpleNamespace(messages=copies, users=list(users.values()), chats=[chat.entity])
 
     async def start(self, *args: Any, **kwargs: Any) -> None:
         self._record("start")

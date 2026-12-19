@@ -22,9 +22,18 @@ from tg_mcp.limits import (
     encode_cursor,
     to_json,
 )
-from tg_mcp.serializers import chat_ref, dialog_to_dict, message_to_dict, person_ref, shrink_message, truncate
+from tg_mcp.serializers import (
+    chat_ref,
+    dialog_to_dict,
+    iso,
+    message_to_dict,
+    person_ref,
+    shrink_message,
+    truncate,
+)
 from tg_mcp.telegram import (
     GLOBAL_SCAN_LIMIT,
+    THREAD_SEARCH_LIMIT,
     ChatNotFound,
     GatewayError,
     RateLimited,
@@ -53,6 +62,12 @@ SCAN_NOTE = (
     f"просмотрено {GLOBAL_SCAN_LIMIT} сообщений с фильтром отправителя на стороне сервера tg-mcp; "
     "уточните chat_id, даты или query"
 )
+THREAD_HELP = "для форума - id темы из list_topics; для канала - id поста, вернутся комментарии к нему"
+THREAD_SCAN_NOTE = (
+    f"просмотрено {THREAD_SEARCH_LIMIT} последних подходящих сообщений ветки с фильтром отправителя "
+    "на стороне сервера tg-mcp; уточните query, даты или media_type"
+)
+MAX_TOPICS = 100
 EPOCH = datetime.min.replace(tzinfo=UTC)
 
 Payload = tuple[dict[str, Any], int]
@@ -85,6 +100,11 @@ def parse_sender(value: int | str | None) -> int | Literal["me"] | None:
     if value is not None and value <= 0:
         raise ToolError(SENDER_ERROR)
     return value
+
+
+def check_thread_id(thread_id: int | None) -> None:
+    if thread_id is not None and thread_id < 1:
+        raise ToolError("thread_id должен быть положительным id темы или поста")
 
 
 def _outward(count: int, pivot: int) -> list[int]:
@@ -213,11 +233,13 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             str | None, Field(description="Не старше этой даты, ISO 8601 (2026-12-01 или 2026-12-01T10:00:00+03:00)")
         ] = None,
         around_id: Annotated[int | None, Field(description=AROUND_HELP)] = None,
+        thread_id: Annotated[int | None, Field(description=THREAD_HELP)] = None,
     ) -> str:
         effective = clamp(limit)
 
         async def impl() -> Payload:
             since_dt = parse_since(since)
+            check_thread_id(thread_id)
             if offset_id is not None and offset_id < 0:
                 raise ToolError("offset_id должен быть положительным id сообщения")
             if around_id is not None and around_id < 1:
@@ -225,8 +247,12 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             if around_id is not None and (offset_id is not None or since_dt is not None):
                 raise ToolError("around_id нельзя сочетать с offset_id и since")
             entity = await gateway.resolve(chat_id)
+            top_id = None
+            if thread_id is not None:
+                thread = await gateway.thread(entity, thread_id)
+                entity, top_id = thread.entity, thread.top_id
             messages, has_more = await gateway.history(
-                entity, effective, offset_id=offset_id, since=since_dt, around_id=around_id
+                entity, effective, offset_id=offset_id, since=since_dt, around_id=around_id, top_id=top_id
             )
             converted = [message_to_dict(m, max_text, chat=entity) for m in messages]
             for item in converted:
@@ -250,6 +276,8 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 "next_offset_id": items[-1]["id"] if more else None,
                 "truncated": truncated,
             }
+            if thread_id is not None:
+                payload["thread_id"] = thread_id
             if around_id is not None:
                 payload["around_id"] = around_id
                 payload["around_found"] = any(item.get("around") for item in items)
@@ -261,6 +289,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             "offset_id": offset_id,
             "since": bool(since),
             "around_id": around_id,
+            "thread_id": thread_id,
         }
         return await run("get_messages", fields, impl)
 
@@ -276,6 +305,9 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
         ] = None,
         max_date: Annotated[str | None, Field(description="Раньше этой даты (не включая её), ISO 8601")] = None,
         media_type: Annotated[MediaType | None, Field(description=MEDIA_HELP)] = None,
+        thread_id: Annotated[
+            int | None, Field(description=f"Искать только в ветке, нужен chat_id: {THREAD_HELP}")
+        ] = None,
     ) -> str:
         effective = clamp(limit)
         text = (query or "").strip()
@@ -283,6 +315,9 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
         async def impl() -> Payload:
             if len(text) > MAX_QUERY_CHARS:
                 raise ToolError(f"query длиннее {MAX_QUERY_CHARS} символов")
+            if thread_id is not None and chat_id is None:
+                raise ToolError("thread_id указывается вместе с chat_id")
+            check_thread_id(thread_id)
             sender = parse_sender(from_user)
             since = parse_since(min_date, "min_date")
             until = parse_since(max_date, "max_date")
@@ -301,6 +336,10 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             capped = False
             if chat_id is not None:
                 chat_entity = await gateway.resolve(chat_id)
+                if thread_id is not None:
+                    thread = await gateway.thread(chat_entity, thread_id)
+                    chat_entity, filters["top_id"] = thread.entity, thread.top_id
+                    payload["thread_id"] = thread_id
                 messages, capped = await gateway.search(text, chat_entity, effective, **filters)
                 payload.update(scope="chat", chat=chat_ref(chat_entity))
             elif gateway.allowed_chats is None:
@@ -337,7 +376,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 if failed:
                     payload["chat_errors"] = failed
             if capped:
-                payload["scan_note"] = SCAN_NOTE
+                payload["scan_note"] = THREAD_SCAN_NOTE if thread_id is not None else SCAN_NOTE
             with_chat = chat_id is None
             budget = Budget(max_response, reserve=ENVELOPE_RESERVE + len(to_json(payload)))
             items = budget.fit([message_to_dict(m, max_text, with_chat=with_chat, chat=chat_entity) for m in messages])
@@ -353,8 +392,47 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             "media_type": media_type,
             "min_date": bool(min_date),
             "max_date": bool(max_date),
+            "thread_id": thread_id,
         }
         return await run("search_messages", fields, impl)
+
+    async def list_topics(
+        chat_id: Annotated[int, Field(description="id форума из list_dialogs (тип forum), вида -100...")],
+        limit: Annotated[int, Field(description=f"Сколько тем вернуть, 1..{MAX_TOPICS}")] = 50,
+        query: Annotated[str | None, Field(description="Подстрока названия темы")] = None,
+    ) -> str:
+        effective = clamp(limit, high=MAX_TOPICS)
+        text = (query or "").strip()
+
+        async def impl() -> Payload:
+            if len(text) > MAX_QUERY_CHARS:
+                raise ToolError(f"query длиннее {MAX_QUERY_CHARS} символов")
+            entity = await gateway.resolve(chat_id)
+            topics = await gateway.topics(entity, effective, text or None)
+            budget = Budget(max_response)
+            items = budget.fit(
+                [
+                    {
+                        "id": t.id,
+                        "title": t.title,
+                        "unread_count": t.unread_count,
+                        "last_message_date": iso(t.last_message_date),
+                        "closed": t.closed,
+                    }
+                    for t in topics
+                ]
+            )
+            payload = {
+                "chat": chat_ref(entity),
+                "topics": items,
+                "count": len(items),
+                "limit": effective,
+                "truncated": budget.exhausted,
+            }
+            return payload, len(items)
+
+        fields = {"chat_id": chat_id, "limit": effective, "query_len": len(text) or None}
+        return await run("list_topics", fields, impl)
 
     async def get_unread(
         limit_per_chat: Annotated[
@@ -453,7 +531,8 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             "Сообщения чата",
             "Сообщения чата от новых к старым: id, дата, автор, текст, reply_to, тип медиа (файлы не скачиваются). "
             "Пагинация: передай offset_id=next_offset_id из прошлого ответа. since ограничивает дату снизу. "
-            "around_id: вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since.",
+            "around_id: вернуть limit сообщений вокруг этого id; нельзя вместе с offset_id и since. "
+            "thread_id: только сообщения темы форума (id из list_topics).",
         ),
         (
             search_messages,
@@ -461,7 +540,15 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             "Поиск сообщений глобально по всем чатам или в одном чате (chat_id): по тексту query и фильтрам "
             'from_user ("me" - свои сообщения), min_date (включительно), max_date (не включая), media_type. '
             "query можно не указывать, если задан фильтр; глобально без query - только с media_type. "
-            'Пример: все мои сообщения в чате - chat_id и from_user="me".',
+            'Пример: все мои сообщения в чате - chat_id и from_user="me". '
+            f"thread_id с chat_id: поиск внутри темы форума, до {THREAD_SEARCH_LIMIT} результатов.",
+        ),
+        (
+            list_topics,
+            "Темы форума",
+            "Темы форума: id, название, число непрочитанных, дата последнего сообщения, закрыта ли. "
+            f"До {MAX_TOPICS} тем за вызов, query ищет по названию темы. "
+            "id темы передай как thread_id в get_messages и search_messages.",
         ),
         (
             get_unread,
