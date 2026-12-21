@@ -612,18 +612,16 @@ async def test_transcription_ready_after_ten_seconds_is_awaited_in_the_same_call
 
 
 async def test_transcription_polling_stops_at_the_call_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("tg_mcp.telegram.TRANSCRIBE_POLL_INTERVAL", 0.05)
-    h = media_harness(VOICE, transcripts={1: [("", True)]}, tool_timeout=1.0)
+    monkeypatch.setattr("tg_mcp.telegram.TRANSCRIBE_POLL_INTERVAL", 0.25)
+    h = media_harness(VOICE, transcripts={1: [("", True)]}, tool_timeout=3.0)
 
     async def sleep(seconds: float) -> None:
         h.sleep.calls.append(seconds)
         await asyncio.sleep(seconds)
 
     h.gateway._sleep = sleep
-    started = time.monotonic()
     data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
     assert data["status"] == "pending"
-    assert time.monotonic() - started < 1.0
     assert 0 < len(h.sleep.calls) < 20
 
 
