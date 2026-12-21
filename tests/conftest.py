@@ -372,8 +372,8 @@ class FakeTelegramClient:
         self.peer_errors: dict[int, BaseException] = {}
         self.op_errors: dict[str, BaseException] = {}
         self.cached: set[int] = set(self.chats)
-        self.filter_from_fails = False
-        self.filter_from_error: BaseException = errors.RpcCallFailError(request=None)
+        self.filter_from_fails = True
+        self.filter_from_error: BaseException = errors.InputFilterInvalidError(request=None)
         self.requests: list[Any] = []
         self.drafts: dict[int, tuple[str, list[Any], int | None]] = {}
         self.undeletable: set[int] = set()

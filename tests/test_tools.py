@@ -315,15 +315,26 @@ async def test_private_chat_sender_scan_reports_cap(harness: Harness, monkeypatc
     assert "scan_note" in data
 
 
+async def test_sender_with_media_filter_in_group_works_although_telegram_rejects_the_pair(harness: Harness) -> None:
+    data = await harness.call("search_messages", chat_id=DEV_ID, media_type="voice", from_user=11)
+    assert message_ids(data) == [102]
+    assert data["truncated"] is False
+    searches = [kw for name, kw in harness.client.calls if name == "iter_messages"]
+    assert ["from_user" in kw for kw in searches] == [True, False]
+
+
 @pytest.mark.parametrize(
     "error",
-    [errors.RpcCallFailError(request=None), ValueError("Request was unsuccessful 5 time(s)")],
-    ids=["rpc_call_fail", "telethon_retries_exhausted"],
+    [
+        errors.InputFilterInvalidError(request=None),
+        errors.RpcCallFailError(request=None),
+        ValueError("Request was unsuccessful 5 time(s)"),
+    ],
+    ids=["input_filter_invalid", "rpc_call_fail", "telethon_retries_exhausted"],
 )
-async def test_sender_with_media_filter_falls_back_to_local_filter_on_rpc_call_fail(
+async def test_sender_with_media_filter_falls_back_to_local_filter_when_telegram_rejects_it(
     harness: Harness, error: Exception
 ) -> None:
-    harness.client.filter_from_fails = True
     harness.client.filter_from_error = error
     voice = {"chat_id": DEV_ID, "media_type": "voice"}
     assert message_ids(await harness.call("search_messages", **voice, from_user=11)) == [102]

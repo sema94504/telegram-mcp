@@ -170,6 +170,9 @@ class SessionInvalidAfterSend(GatewayError):
         )
 
 
+SENDER_FILTER_REJECTED = (errors.RpcCallFailError, errors.InputFilterInvalidError, TelegramServerError)
+
+
 class StartupError(RuntimeError):
     pass
 
@@ -736,11 +739,11 @@ class TelegramGateway:
         local = from_user is not None and (entity is None or isinstance(entity, types.User))
         try:
             found, capped = await self._run("search", lambda: collect(local), scan=local)
-        except (errors.RpcCallFailError, TelegramServerError, ValueError) as exc:
-            rpc_fail = isinstance(exc, (errors.RpcCallFailError, TelegramServerError))
-            if local or from_user is None or (rpc_fail and media is None):
+        except (*SENDER_FILTER_REJECTED, ValueError) as exc:
+            rejected = isinstance(exc, SENDER_FILTER_REJECTED)
+            if local or from_user is None or (rejected and media is None):
                 raise
-            reason = "RPC_CALL_FAIL with sender and media filter" if rpc_fail else "sender not resolved"
+            reason = f"{type(exc).__name__} with sender and media filter" if rejected else "sender not resolved"
             logger.warning("telegram op=search: %s, filtering sender locally", reason)
             found, capped = await self._run("search", lambda: collect(True), scan=True)
         return [m for m in found if self.is_allowed(getattr(m, "chat_id", None))], capped
@@ -799,10 +802,10 @@ class TelegramGateway:
         page = min(limit, THREAD_SEARCH_LIMIT)
         try:
             fetched = await self._run("search", lambda: first_page(page))
-        except (errors.RpcCallFailError, TelegramServerError):
+        except SENDER_FILTER_REJECTED as exc:
             if from_user is None or media is None:
                 raise
-            reason = "RPC_CALL_FAIL with sender and media filter"
+            reason = f"{type(exc).__name__} with sender and media filter"
         else:
             if fetched is not None:
                 found = [m for m in fetched if in_range(m)]
