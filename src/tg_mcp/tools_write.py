@@ -106,6 +106,7 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             entity = await gateway.resolve(chat_id)
             target = reply_to
             payload: dict[str, Any] = {}
+            thread = None
             if thread_id is not None:
                 thread = await gateway.thread(entity, thread_id)
                 entity = thread.entity
@@ -116,7 +117,7 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
                     target = thread.top_id
             message = await gateway.send(entity, body, entities, reply_to=target)
             fields["sent_id"] = message.id
-            return {"chat": chat_ref(entity), "sent": write_result(message, entity), **payload}, 1
+            return {"chat": chat_ref(entity), "sent": write_result(message, entity, thread), **payload}, 1
 
         return await invoke("send_message", fields, impl, gateway, timeout)
 

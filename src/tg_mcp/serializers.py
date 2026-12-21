@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from telethon import utils
 from telethon.extensions import markdown
 from telethon.tl import types
 
 from tg_mcp.limits import to_json
+
+if TYPE_CHECKING:
+    from tg_mcp.telegram import ThreadRef
 
 _CAMEL_RE = re.compile(r"(?<!^)(?=[A-Z])")
 _LINK_RE = re.compile(r"\[[^\]]*\]\([^)\s]+\)")
@@ -191,20 +194,29 @@ def _reply_to(message: Any) -> int | None:
     return getattr(reply, "reply_to_msg_id", None)
 
 
-def message_link(message: Any, chat: Any) -> str | None:
+def chat_link(chat: Any) -> str | None:
     if not isinstance(chat, types.Channel):
         return None
     username = chat.username or next((u.username for u in chat.usernames or [] if u.active), None)
-    link = f"https://t.me/{username}" if username else f"https://t.me/c/{chat.id}"
+    return f"https://t.me/{username}" if username else f"https://t.me/c/{chat.id}"
+
+
+def message_link(message: Any, chat: Any, thread: ThreadRef | None = None) -> str | None:
+    if thread is not None and thread.channel is not None:
+        post = f"{chat_link(thread.channel)}/{thread.post_id}"
+        return post if message.id == thread.top_id else f"{post}?comment={message.id}"
+    link = chat_link(chat)
+    if link is None:
+        return None
     topic = topic_id(message, chat)
     if topic is not None and topic != 1:
         link += f"/{topic}"
     return f"{link}/{message.id}"
 
 
-def write_result(message: Any, chat: Any) -> dict[str, Any]:
+def write_result(message: Any, chat: Any, thread: ThreadRef | None = None) -> dict[str, Any]:
     result: dict[str, Any] = {"id": message.id, "date": iso(message.date)}
-    link = message_link(message, chat)
+    link = message_link(message, chat, thread)
     if link is not None:
         result["link"] = link
     return result
@@ -242,11 +254,11 @@ def _reactions(message: Any) -> list[dict[str, Any]]:
     return result
 
 
-def _details(message: Any, chat: Any) -> dict[str, Any]:
+def _details(message: Any, chat: Any, thread: ThreadRef | None) -> dict[str, Any]:
     replies = getattr(message, "replies", None)
     edit_date = None if getattr(message, "edit_hide", False) else getattr(message, "edit_date", None)
     details = {
-        "link": message_link(message, chat),
+        "link": message_link(message, chat, thread),
         "forwarded_from": _forwarded_from(message),
         "reactions": _reactions(message),
         "views": getattr(message, "views", None),
@@ -259,7 +271,9 @@ def _details(message: Any, chat: Any) -> dict[str, Any]:
     return {key: value for key, value in details.items() if value}
 
 
-def message_to_dict(message: Any, max_text_chars: int, *, with_chat: bool = False, chat: Any = None) -> dict[str, Any]:
+def message_to_dict(
+    message: Any, max_text_chars: int, *, with_chat: bool = False, chat: Any = None, thread: ThreadRef | None = None
+) -> dict[str, Any]:
     if chat is None:
         chat = getattr(message, "chat", None)
     full = render_text(message)
@@ -285,7 +299,7 @@ def message_to_dict(message: Any, max_text_chars: int, *, with_chat: bool = Fals
         item["service"] = _snake(type(action).__name__.removeprefix("MessageAction"))
     if getattr(message, "out", False):
         item["out"] = True
-    item.update(_details(message, chat))
+    item.update(_details(message, chat, thread))
     return item
 
 

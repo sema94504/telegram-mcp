@@ -15,6 +15,8 @@ from conftest import (
     FORUM_ID,
     GROUP,
     GROUP_ID,
+    PUBLIC,
+    PUBLIC_ID,
     VOICE,
     FakeTelegramClient,
     Harness,
@@ -308,6 +310,31 @@ async def test_thread_id_on_channel_returns_comments_from_discussion_group(blog:
     assert (data["channel"]["id"], data["post_id"]) == (BLOG_ID, 801)
     assert "thread_id" not in data
     assert blog.client.forbidden_calls() == []
+
+
+async def test_comment_links_point_to_the_channel_post(blog: Harness) -> None:
+    read = await blog.call("get_messages", chat_id=BLOG_ID, thread_id=801)
+    assert [m["link"] for m in read["messages"]] == [
+        "https://t.me/c/80/801?comment=903",
+        "https://t.me/c/80/801?comment=902",
+    ]
+    around = await blog.call("get_messages", chat_id=BLOG_ID, thread_id=801, around_id=902, limit=2)
+    assert {m["link"] for m in around["messages"]} == {m["link"] for m in read["messages"]}
+    found = await blog.call("search_messages", query="второй", chat_id=BLOG_ID, thread_id=801)
+    assert [m["link"] for m in found["messages"]] == ["https://t.me/c/80/801?comment=903"]
+
+
+async def test_comment_links_of_a_public_channel_use_its_username() -> None:
+    harness = make_harness(FakeTelegramClient([*default_chats(), *discussion_chats(PUBLIC)]))
+    read = await harness.call("get_messages", chat_id=PUBLIC_ID, thread_id=801)
+    assert read["messages"][0]["link"] == "https://t.me/publicchan/801?comment=903"
+    found = await harness.call("search_messages", chat_id=PUBLIC_ID, thread_id=801, from_user=10)
+    assert [m["link"] for m in found["messages"]] == ["https://t.me/publicchan/801?comment=902"]
+
+
+async def test_discussion_group_read_directly_keeps_its_own_links(blog: Harness) -> None:
+    data = await blog.call("get_messages", chat_id=GROUP_ID, limit=1)
+    assert data["messages"][0]["link"] == "https://t.me/c/70/903"
 
 
 async def test_discussion_root_is_message_with_smallest_id(blog: Harness) -> None:

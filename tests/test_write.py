@@ -150,6 +150,12 @@ async def test_send_reply_inside_thread_goes_as_is(full: Harness) -> None:
     assert sends == [(FORUM_ID, 502), (GROUP_ID, 902)]
 
 
+async def test_send_comment_links_to_the_channel_post(full: Harness) -> None:
+    data = await full.call("send_message", chat_id=BLOG_ID, text="коммент", thread_id=801)
+    assert data["sent"]["id"] == 906
+    assert data["sent"]["link"] == "https://t.me/c/80/801?comment=906"
+
+
 async def test_send_into_forum_topic_links_to_topic(full: Harness) -> None:
     topic = await full.call("send_message", chat_id=FORUM_ID, text="в тему", thread_id=501)
     general = await full.call("send_message", chat_id=FORUM_ID, text="в общую", thread_id=1)

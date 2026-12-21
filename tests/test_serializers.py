@@ -1,13 +1,34 @@
 from typing import Any
 
 import pytest
-from conftest import ALICE, BASE, DEV, FAMILY, FORUM, NEWS, PUBLIC, PUBLIC_ID, make_message, topic_header
+from conftest import (
+    ALICE,
+    BASE,
+    BLOG,
+    DEV,
+    FAMILY,
+    FORUM,
+    GROUP,
+    NEWS,
+    PUBLIC,
+    PUBLIC_ID,
+    make_message,
+    topic_header,
+)
 from telethon import types
 from telethon.extensions import markdown
 from telethon.tl.types import MessageEntityBold, MessageEntityTextUrl
 
 from tg_mcp.limits import to_json
-from tg_mcp.serializers import cut_markdown, lost_formatting, message_link, message_to_dict, shrink_message
+from tg_mcp.serializers import (
+    cut_markdown,
+    lost_formatting,
+    message_link,
+    message_to_dict,
+    shrink_message,
+    write_result,
+)
+from tg_mcp.telegram import ThreadRef
 
 
 def test_text_keeps_hidden_links_and_formatting() -> None:
@@ -88,6 +109,25 @@ def test_message_link(chat: Any, kwargs: dict[str, Any], expected: str | None) -
     msg = make_message(chat, 7, "x", **kwargs)
     assert message_link(msg, chat) == expected
     assert message_to_dict(msg, 4000).get("link") == expected
+
+
+@pytest.mark.parametrize(
+    ("channel", "post"),
+    [(PUBLIC, "https://t.me/publicchan/801"), (BLOG, "https://t.me/c/80/801")],
+)
+def test_comment_links_are_built_from_the_channel_post(channel: Any, post: str) -> None:
+    thread = ThreadRef(GROUP, 901, channel=channel, post_id=801)
+    comment = make_message(GROUP, 903, "x", reply_to=901)
+    assert message_link(comment, GROUP, thread) == f"{post}?comment=903"
+    assert message_to_dict(comment, 4000, chat=GROUP, thread=thread)["link"] == f"{post}?comment=903"
+    assert write_result(comment, GROUP, thread)["link"] == f"{post}?comment=903"
+    assert message_link(make_message(GROUP, 901, "пост"), GROUP, thread) == post
+
+
+def test_forum_thread_links_are_unchanged() -> None:
+    thread = ThreadRef(FORUM, 501)
+    message = make_message(FORUM, 7, "x", reply_to=topic_header(501))
+    assert message_link(message, FORUM, thread) == "https://t.me/c/50/501/7"
 
 
 def test_link_uses_active_collectible_username() -> None:

@@ -347,24 +347,24 @@ def forum_chat() -> FakeChat:
     )
 
 
-def discussion_chats() -> list[FakeChat]:
+def discussion_chats(channel: Any = BLOG) -> list[FakeChat]:
     comments = types.MessageReplies(replies=2, replies_pts=0, comments=True, channel_id=GROUP.id)
     return [
         FakeChat(
-            BLOG,
+            channel,
             [
-                make_message(BLOG, 801, "пост с обсуждением", sender=BLOG, minutes=30, replies=comments),
-                make_message(BLOG, 802, "пост без обсуждения", sender=BLOG, minutes=31),
+                make_message(channel, 801, "пост с обсуждением", sender=channel, minutes=30, replies=comments),
+                make_message(channel, 802, "пост без обсуждения", sender=channel, minutes=31),
             ],
             discussion={801: (GROUP_ID, [905, 901])},
         ),
         FakeChat(
             GROUP,
             [
-                make_message(GROUP, 901, "пост с обсуждением", sender=BLOG, minutes=30),
+                make_message(GROUP, 901, "пост с обсуждением", sender=channel, minutes=30),
                 make_message(GROUP, 902, "первый коммент", sender=ALICE, minutes=32, reply_to=901),
                 make_message(GROUP, 903, "второй коммент", sender=BOT, minutes=33, reply_to=901),
-                make_message(GROUP, 905, "", sender=BLOG, minutes=30, media=PHOTO),
+                make_message(GROUP, 905, "", sender=channel, minutes=30, media=PHOTO),
             ],
         ),
     ]

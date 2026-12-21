@@ -248,7 +248,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             messages, has_more = await gateway.history(
                 entity, effective, offset_id=offset_id, since=since_dt, around_id=around_id, top_id=top_id
             )
-            converted = [message_to_dict(m, max_text, chat=entity) for m in messages]
+            converted = [message_to_dict(m, max_text, chat=entity, thread=thread) for m in messages]
             for item in converted:
                 if item["id"] == around_id:
                     item["around"] = True
@@ -331,6 +331,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             }
             payload: dict[str, Any] = {}
             chat_entity = None
+            thread = None
             capped = False
             if chat_id is not None:
                 chat_entity = await gateway.resolve(chat_id)
@@ -377,7 +378,9 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                 payload["scan_note"] = THREAD_SCAN_NOTE if thread_id is not None else SCAN_NOTE
             with_chat = chat_id is None
             budget = Budget(max_response, reserve=ENVELOPE_RESERVE + len(to_json(payload)))
-            items = budget.fit([message_to_dict(m, max_text, with_chat=with_chat, chat=chat_entity) for m in messages])
+            items = budget.fit(
+                [message_to_dict(m, max_text, with_chat=with_chat, chat=chat_entity, thread=thread) for m in messages]
+            )
             truncated = budget.exhausted or capped or "not_searched_chat_ids" in payload
             payload.update(messages=items, count=len(items), truncated=truncated)
             return payload, len(items)
