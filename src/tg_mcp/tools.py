@@ -33,6 +33,7 @@ from tg_mcp.telegram import (
     GLOBAL_SCAN_LIMIT,
     THREAD_SEARCH_LIMIT,
     ChatNotFound,
+    ScanCap,
     TelegramGateway,
     ThreadRef,
 )
@@ -64,12 +65,17 @@ SENDER_HELP = 'Только сообщения отправителя: "me" - с
 MEDIA_HELP = "Только сообщения с вложением этого типа: round - видеосообщения (кружки), url - со ссылками"
 MAX_USER_ID = 2**63 - 1
 SENDER_ERROR = f'from_user: ожидается "me" или id пользователя (целое число от 1 до {MAX_USER_ID})'
-SCAN_NOTE = f"просмотрено {GLOBAL_SCAN_LIMIT} сообщений на стороне сервера tg-mcp; уточните chat_id, даты или query"
+SCAN_NOTE = (
+    f"просмотрено {GLOBAL_SCAN_LIMIT} сообщений с фильтром отправителя на стороне сервера tg-mcp; "
+    "уточните chat_id, даты или query"
+)
+MAX_DATE_SCAN_NOTE = f"просмотрено {GLOBAL_SCAN_LIMIT} сообщений: Telegram не учёл max_date; уточните даты"
 THREAD_HELP = "для форума - id темы из list_topics; для канала - id поста, вернутся комментарии к нему"
 THREAD_SCAN_NOTE = (
     f"поиск в ветке за один вызов просматривает не больше {THREAD_SEARCH_LIMIT} последних подходящих сообщений; "
     "уточните query, даты или media_type"
 )
+SCAN_NOTES: dict[ScanCap, str] = {"sender": SCAN_NOTE, "max_date": MAX_DATE_SCAN_NOTE, "thread": THREAD_SCAN_NOTE}
 MESSAGE_FIELDS = "Поля сообщений - как в get_messages."
 MAX_TOPICS = 100
 EPOCH = datetime.min.replace(tzinfo=UTC)
@@ -329,7 +335,7 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             payload: dict[str, Any] = {}
             chat_entity = None
             thread = None
-            capped = False
+            capped: ScanCap | None = None
             if chat_id is not None:
                 chat_entity = await gateway.resolve(chat_id)
                 if thread_id is not None:
@@ -371,14 +377,14 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                     payload["not_searched_chat_ids"] = not_searched
                 if failed:
                     payload["chat_errors"] = failed
-            if capped:
-                payload["scan_note"] = THREAD_SCAN_NOTE if thread_id is not None else SCAN_NOTE
+            if capped is not None:
+                payload["scan_note"] = SCAN_NOTES[capped]
             with_chat = chat_id is None
             budget = Budget(max_response, reserve=ENVELOPE_RESERVE + len(to_json(payload)))
             items = budget.fit(
                 [message_to_dict(m, max_text, with_chat=with_chat, chat=chat_entity, thread=thread) for m in messages]
             )
-            truncated = budget.exhausted or capped or "not_searched_chat_ids" in payload
+            truncated = budget.exhausted or capped is not None or "not_searched_chat_ids" in payload
             payload.update(messages=items, count=len(items), truncated=truncated)
             return payload, len(items)
 

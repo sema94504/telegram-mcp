@@ -272,6 +272,58 @@ async def test_search_inside_topic_messages_past_max_date_beyond_the_scan_limit_
     assert "scan_note" in data
 
 
+def search_limits(client: FakeTelegramClient) -> list[int]:
+    return [r.limit for r in client.requests if isinstance(r, functions.messages.SearchRequest)]
+
+
+@pytest.mark.parametrize(("limit", "expected"), [(1, [503]), (3, [503, 502])])
+async def test_search_inside_topic_album_at_max_date_costs_one_follow_up_request(
+    limit: int, expected: list[int]
+) -> None:
+    chat = forum_chat()
+    album = {"sender": ALICE, "minutes": 10, "media": PHOTO, "grouped_id": 9, "reply_to": topic_header(501)}
+    chat.messages += [make_message(FORUM, 520 + i, **album) for i in range(10)]
+    harness = make_harness(FakeTelegramClient([chat]))
+    topic = {"chat_id": FORUM_ID, "thread_id": 501, "limit": limit}
+    data = await harness.call("search_messages", **topic, max_date="2026-12-01T12:10:00+00:00")
+    assert message_ids(data) == expected
+    assert data["truncated"] is False
+    assert "scan_note" not in data
+    assert search_limits(harness.client) == [limit, 20]
+
+
+async def test_search_inside_topic_burst_at_max_date_is_fetched_in_pages_of_20() -> None:
+    chat = forum_chat()
+    chat.messages += [
+        make_message(FORUM, 600 + i, f"сообщение {i}", sender=ALICE, minutes=10, reply_to=topic_header(501))
+        for i in range(120)
+    ]
+    harness = make_harness(FakeTelegramClient([chat]))
+    topic = {"chat_id": FORUM_ID, "thread_id": 501, "limit": 1}
+    data = await harness.call("search_messages", **topic, max_date="2026-12-01T12:10:00+00:00")
+    assert data["messages"] == []
+    assert data["truncated"] is True
+    assert "scan_note" in data
+    assert search_limits(harness.client) == [1, 20, 20, 20, 20, 20]
+
+
+async def test_search_inside_topic_follow_up_page_returns_at_most_100_and_marks_the_rest_truncated() -> None:
+    chat = forum_chat()
+    chat.messages += [
+        make_message(FORUM, 600 + i, f"релиз 2.{i}", sender=ALICE, minutes=10 + i, reply_to=topic_header(501))
+        for i in range(99)
+    ]
+    chat.messages.append(make_message(FORUM, 700, "релиз 3.0", sender=ALICE, minutes=200, reply_to=topic_header(501)))
+    harness = make_harness(FakeTelegramClient([chat]))
+    topic = {"query": "релиз", "chat_id": FORUM_ID, "thread_id": 501, "limit": 200}
+    data = await harness.call("search_messages", **topic, max_date="2026-12-01T15:20:00+00:00")
+    assert data["count"] == 100
+    assert message_ids(data)[-2:] == [600, 503]
+    assert data["truncated"] is True
+    assert "scan_note" in data
+    assert search_limits(harness.client) == [100, 20]
+
+
 async def test_search_inside_topic_older_messages_on_a_full_page_do_not_mark_truncated() -> None:
     harness = make_harness(FakeTelegramClient([releases_topic()]))
     topic = {"query": "релиз", "chat_id": FORUM_ID, "thread_id": 501}

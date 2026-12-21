@@ -322,15 +322,17 @@ async def test_search_max_date_with_fraction_keeps_its_own_second(args: dict[str
     assert data["truncated"] is False
 
 
+@pytest.mark.parametrize("args", [{}, {"from_user": 10}], ids=["history", "sender_by_telegram"])
 async def test_search_messages_past_max_date_beyond_the_scan_cap_mark_truncated(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, args: dict[str, Any]
 ) -> None:
     harness = make_harness(boundary_photos())
     monkeypatch.setattr("tg_mcp.telegram.GLOBAL_SCAN_LIMIT", 2)
-    data = await harness.call("search_messages", chat_id=DEV_ID, limit=2, max_date="2026-12-01T12:40:00+00:00")
+    data = await harness.call("search_messages", chat_id=DEV_ID, **args, limit=2, max_date="2026-12-01T12:40:00+00:00")
     assert data["messages"] == []
     assert data["truncated"] is True
-    assert "scan_note" in data
+    assert "max_date" in data["scan_note"]
+    assert "отправител" not in data["scan_note"]
 
 
 @pytest.mark.parametrize("max_date", ["2038-01-19T03:14:07+00:00", "2038-01-19T03:14:06.500+00:00"])
@@ -363,7 +365,7 @@ async def test_global_search_from_user_reports_scan_cap(harness: Harness, monkey
     data = await harness.call("search_messages", query="deploy", from_user=10)
     assert data["messages"] == []
     assert data["truncated"] is True
-    assert "scan_note" in data
+    assert "с фильтром отправителя" in data["scan_note"]
 
 
 async def test_search_me_in_private_chat_walks_history_without_search_request(harness: Harness) -> None:
@@ -388,7 +390,7 @@ async def test_private_chat_sender_scan_reports_cap(harness: Harness, monkeypatc
     data = await harness.call("search_messages", chat_id=ALICE_ID, from_user="me")
     assert data["messages"] == []
     assert data["truncated"] is True
-    assert "scan_note" in data
+    assert "с фильтром отправителя" in data["scan_note"]
 
 
 async def test_sender_with_media_filter_in_group_works_although_telegram_rejects_the_pair(harness: Harness) -> None:
@@ -433,7 +435,7 @@ async def test_unresolved_sender_in_group_is_filtered_locally(monkeypatch: pytes
     capped = await harness.call("search_messages", chat_id=DEV_ID, from_user=77)
     assert capped["messages"] == []
     assert capped["truncated"] is True
-    assert "scan_note" in capped
+    assert "с фильтром отправителя" in capped["scan_note"]
     assert client.forbidden_calls() == []
 
 
@@ -507,7 +509,7 @@ async def test_global_search_min_date_skips_older_results_without_stopping(monke
     capped = await harness.call("search_messages", query="deploy", from_user=10, min_date="2026-12-01T12:15:00+00:00")
     assert capped["messages"] == []
     assert capped["truncated"] is True
-    assert "scan_note" in capped
+    assert "с фильтром отправителя" in capped["scan_note"]
 
 
 def test_media_filters_cover_design_list() -> None:
