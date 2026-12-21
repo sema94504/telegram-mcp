@@ -18,6 +18,7 @@ from conftest import (
     PUBLIC,
     PUBLIC_ID,
     VOICE,
+    FakeChat,
     FakeTelegramClient,
     Harness,
     default_chats,
@@ -179,8 +180,67 @@ async def test_search_inside_topic_respects_dates(forum: Harness) -> None:
     assert message_ids(await forum.call("search_messages", **topic, max_date="2026-12-01T12:03:00+00:00")) == [502]
     assert message_ids(await forum.call("search_messages", **topic, min_date="2026-12-01T12:03:00+00:00")) == [503]
     assert forum.client.call_names().count("SearchRequest") == 2
-    bound = datetime(2026, 12, 1, 12, 3, tzinfo=UTC)
-    assert [(r.min_date, r.max_date) for r in forum.client.requests] == [(None, bound), (bound, None)]
+    last_second = datetime(2026, 12, 1, 12, 2, 59, tzinfo=UTC)
+    assert [(r.min_date, r.max_date) for r in forum.client.requests] == [(None, last_second), (None, None)]
+
+
+def releases_topic() -> FakeChat:
+    chat = forum_chat()
+    chat.messages.append(
+        make_message(FORUM, 506, "релиз 2.0", sender=ALICE, minutes=4 * 24 * 60, reply_to=topic_header(501))
+    )
+    return chat
+
+
+@pytest.mark.parametrize("min_date", ["2026-12-01T12:02:00+00:00", "2026-12-01T12:01:59+00:00"])
+async def test_search_inside_topic_min_date_keeps_the_oldest_matches(min_date: str) -> None:
+    harness = make_harness(FakeTelegramClient([releases_topic()]))
+    topic = {"query": "релиз", "chat_id": FORUM_ID, "thread_id": 501}
+    data = await harness.call("search_messages", **topic, min_date=min_date)
+    assert message_ids(data) == [506, 503, 502]
+    assert data["truncated"] is False
+
+
+@pytest.mark.parametrize("chat_id", [FORUM_ID, BLOG_ID])
+async def test_search_inside_thread_message_at_max_date_takes_no_result_slot(chat_id: int) -> None:
+    harness = make_harness(FakeTelegramClient([releases_topic(), *discussion_chats()]))
+    group = harness.client.chats[GROUP_ID]
+    group.messages.append(make_message(GROUP, 906, "третий коммент", sender=ALICE, minutes=40, reply_to=901))
+    thread_id, newest = (501, 506) if chat_id == FORUM_ID else (801, 906)
+    date = next(m.date for c in harness.client.chats.values() for m in c.messages if m.id == newest)
+    data = await harness.call(
+        "search_messages", chat_id=chat_id, thread_id=thread_id, limit=2, max_date=date.isoformat()
+    )
+    assert message_ids(data) == ([503, 502] if chat_id == FORUM_ID else [903, 902])
+    assert data["truncated"] is False
+    assert "scan_note" not in data
+
+
+async def test_search_inside_topic_older_messages_on_a_full_page_do_not_mark_truncated() -> None:
+    harness = make_harness(FakeTelegramClient([releases_topic()]))
+    topic = {"query": "релиз", "chat_id": FORUM_ID, "thread_id": 501}
+    data = await harness.call("search_messages", **topic, limit=3, min_date="2026-12-01T12:03:00+00:00")
+    assert message_ids(data) == [506, 503]
+    assert data["truncated"] is False
+    assert "scan_note" not in data
+
+
+async def test_thread_sender_scan_that_reaches_min_date_is_complete(monkeypatch: pytest.MonkeyPatch) -> None:
+    chat = forum_chat()
+    chat.messages += [
+        make_message(FORUM, 519, "", sender=BOT, minutes=15, media=VOICE, reply_to=topic_header(501)),
+        make_message(FORUM, 520, "", sender=BOT, minutes=20, media=VOICE, reply_to=topic_header(501)),
+        make_message(FORUM, 521, "", sender=ALICE, minutes=21, media=VOICE, reply_to=topic_header(501)),
+    ]
+    harness = make_harness(FakeTelegramClient([chat]))
+    monkeypatch.setattr("tg_mcp.telegram.THREAD_SEARCH_LIMIT", 3)
+    voice = {"chat_id": FORUM_ID, "thread_id": 501, "media_type": "voice", "from_user": 11}
+    data = await harness.call("search_messages", **voice, min_date="2026-12-01T12:20:00+00:00")
+    assert message_ids(data) == [520]
+    assert data["truncated"] is False
+    capped = await harness.call("search_messages", **voice, min_date="2026-12-01T12:10:00+00:00")
+    assert message_ids(capped) == [520, 519]
+    assert capped["truncated"] is True
 
 
 async def test_search_inside_topic_without_query_returns_whole_topic(forum: Harness) -> None:

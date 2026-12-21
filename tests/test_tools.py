@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -13,6 +14,7 @@ from conftest import (
     FORUM_ID,
     ME,
     NEWS_ID,
+    PHOTO,
     FakeChat,
     FakeTelegramClient,
     Harness,
@@ -265,6 +267,42 @@ async def test_search_date_range_is_inclusive_from_and_exclusive_to(harness: Har
         "search_messages", chat_id=DEV_ID, min_date="2026-12-01T12:11:00+00:00", max_date="2026-12-01T12:13:00+00:00"
     )
     assert message_ids(data) == [103, 102]
+    searches = [kw for name, kw in harness.client.calls if name == "iter_messages"]
+    assert [kw["offset_date"] for kw in searches] == [datetime(2026, 12, 1, 12, 12, 59, tzinfo=UTC)]
+
+
+def photos_up_to(minutes: int) -> FakeTelegramClient:
+    client = FakeTelegramClient()
+    client.chats[DEV_ID].messages += [
+        make_message(DEV, 110, "фото один", sender=ALICE, minutes=minutes - 2, media=PHOTO),
+        make_message(DEV, 111, "фото два", sender=ALICE, minutes=minutes - 1, media=PHOTO),
+        make_message(DEV, 112, "фото три", sender=ALICE, minutes=minutes, media=PHOTO),
+        make_message(DEV, 113, "", sender=ALICE, minutes=minutes, media=PHOTO),
+    ]
+    return client
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"chat_id": DEV_ID},
+        {"chat_id": DEV_ID, "media_type": "photo"},
+        {"chat_id": DEV_ID, "query": "фото"},
+        {"query": "фото"},
+    ],
+    ids=["history", "media_filter", "query", "global"],
+)
+async def test_search_message_at_max_date_is_excluded_and_takes_no_result_slot(args: dict[str, Any]) -> None:
+    harness = make_harness(photos_up_to(40))
+    data = await harness.call("search_messages", **args, limit=2, max_date="2026-12-01T12:40:00+00:00")
+    assert message_ids(data) == [111, 110]
+    assert data["truncated"] is False
+
+
+async def test_search_max_date_with_fraction_keeps_its_own_second() -> None:
+    harness = make_harness(photos_up_to(40))
+    data = await harness.call("search_messages", chat_id=DEV_ID, limit=2, max_date="2026-12-01T12:40:00.500+00:00")
+    assert message_ids(data) == [113, 112]
 
 
 async def test_search_requires_query_or_filter(harness: Harness) -> None:

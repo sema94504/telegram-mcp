@@ -218,6 +218,18 @@ def matches_filter(message: Any, media_filter: Any) -> bool:
     raise AssertionError(f"unsupported filter {kind.__name__}")
 
 
+def wire_date(value: datetime) -> datetime:
+    return value.replace(microsecond=0)
+
+
+def live_min_date(found: list[Any], bound: datetime) -> list[Any]:
+    newer = [m for m in found if m.date > bound]
+    if not newer:
+        return [m for m in found if m.date >= bound]
+    cut = min(newer, key=lambda m: (m.date, m.id)).id
+    return [m for m in found if m.id > cut]
+
+
 def first_url(text: str, entities: list[Any]) -> str | None:
     for entity in entities:
         if isinstance(entity, types.MessageEntityTextUrl):
@@ -525,7 +537,7 @@ class FakeTelegramClient:
                 continue
             if sender is not None and msg.sender_id != sender:
                 continue
-            if offset_date is not None and not msg.date < offset_date:
+            if offset_date is not None and msg.date > wire_date(offset_date):
                 continue
             if reply_to is not None and not in_thread(msg, reply_to):
                 continue
@@ -675,7 +687,11 @@ class FakeTelegramClient:
                 continue
             if sender is not None and msg.sender_id != sender:
                 continue
+            if request.max_date is not None and msg.date > wire_date(request.max_date):
+                continue
             found.append(msg)
+        if request.min_date is not None:
+            found = live_min_date(found, wire_date(request.min_date))
         found = found[: request.limit]
         users = {m._sender.id: m._sender for m in found if isinstance(m._sender, types.User)}
         copies = []

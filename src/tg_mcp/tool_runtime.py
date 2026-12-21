@@ -1,7 +1,7 @@
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
@@ -10,6 +10,8 @@ from telethon import errors
 
 from tg_mcp.limits import to_json
 from tg_mcp.telegram import (
+    FIRST_DATE,
+    LAST_DATE,
     GatewayError,
     RateLimited,
     RequestTimeout,
@@ -24,9 +26,6 @@ READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempot
 
 CHAT_ID_HELP = "id чата из list_dialogs: пользователь > 0, группа < 0, канал или супергруппа -100..."
 MAX_MESSAGE_ID = 2**31 - 1
-UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-FIRST_DATE = UNIX_EPOCH + timedelta(seconds=-(2**31))
-LAST_DATE = UNIX_EPOCH + timedelta(seconds=2**31 - 1)
 
 Payload = tuple[dict[str, Any], int]
 

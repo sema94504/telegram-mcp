@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from telethon import TelegramClient, errors, utils
@@ -37,6 +37,9 @@ TRANSCRIBE_POLL_INTERVAL = 2.0
 TRANSCRIBE_MAX_WAIT = 10.0
 ALERT_WAIT = 15.0
 STOP_ALERT_WAIT = 5.0
+UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+FIRST_DATE = UNIX_EPOCH + timedelta(seconds=-(2**31))
+LAST_DATE = UNIX_EPOCH + timedelta(seconds=2**31 - 1)
 MENTION_URL = re.compile(r"^@|\+|tg://user\?id=(\d+)")
 
 SESSION_ERRORS = (
@@ -181,6 +184,21 @@ def describe_rpc_error(exc: errors.RPCError) -> str:
     if type(exc).__module__.endswith("rpcbaseerrors"):
         return str(exc.message)
     return type(exc).__name__
+
+
+def last_second_before(value: datetime) -> datetime:
+    whole = value.replace(microsecond=0)
+    return max(whole if value.microsecond else whole - timedelta(seconds=1), FIRST_DATE)
+
+
+def in_dates(message: Any, min_date: datetime | None, max_date: datetime | None) -> bool:
+    if message.date is None:
+        return True
+    return (min_date is None or message.date >= min_date) and (max_date is None or message.date < max_date)
+
+
+def reached_before(messages: list[Any], min_date: datetime | None) -> bool:
+    return min_date is not None and any(m.date is not None and m.date < min_date for m in messages)
 
 
 def sent_by(message: Any, from_user: int | Literal["me"], self_id: int) -> bool:
@@ -722,7 +740,7 @@ class TelegramGateway:
                 search=query or None,
                 filter=media,
                 from_user=None if local else from_user,
-                offset_date=max_date,
+                offset_date=last_second_before(max_date) if max_date is not None else None,
             ):
                 too_old = min_date is not None and message.date is not None and message.date < min_date
                 if too_old and entity is not None:
@@ -731,7 +749,7 @@ class TelegramGateway:
                     if scanned >= GLOBAL_SCAN_LIMIT:
                         return result, True
                     scanned += 1
-                if too_old or (local and not sent_by(message, from_user, me)):
+                if not in_dates(message, min_date, max_date) or (local and not sent_by(message, from_user, me)):
                     continue
                 result.append(message)
                 if len(result) >= limit:
@@ -769,8 +787,8 @@ class TelegramGateway:
                     peer=entity,
                     q=query,
                     filter=media() if media is not None else types.InputMessagesFilterEmpty(),
-                    min_date=min_date,
-                    max_date=max_date,
+                    min_date=None,
+                    max_date=last_second_before(max_date) if max_date is not None else None,
                     offset_id=0,
                     add_offset=0,
                     limit=page,
@@ -796,10 +814,8 @@ class TelegramGateway:
                     return None
             return await fetch(page, sender)
 
-        def in_range(message: Any) -> bool:
-            if message.date is None:
-                return True
-            return (min_date is None or message.date >= min_date) and (max_date is None or message.date < max_date)
+        def capped(fetched: list[Any], page: int, found: list[Any]) -> bool:
+            return len(fetched) >= page and len(found) < limit and not reached_before(fetched, min_date)
 
         page = min(limit, THREAD_SEARCH_LIMIT)
         try:
@@ -810,13 +826,13 @@ class TelegramGateway:
             reason = f"{type(exc).__name__} with sender and media filter"
         else:
             if fetched is not None:
-                found = [m for m in fetched if in_range(m)]
-                return found, len(fetched) >= page and len(found) < limit
+                found = [m for m in fetched if in_dates(m, min_date, max_date)]
+                return found, capped(fetched, page, found)
             reason = "sender not resolved"
         logger.warning("telegram op=search: %s, filtering sender locally", reason)
         scanned = await self._run("search", lambda: fetch(THREAD_SEARCH_LIMIT, None))
-        found = [m for m in scanned if in_range(m) and sent_by(m, from_user, me)][:limit]
-        return found, len(scanned) >= THREAD_SEARCH_LIMIT and len(found) < limit
+        found = [m for m in scanned if in_dates(m, min_date, max_date) and sent_by(m, from_user, me)][:limit]
+        return found, capped(scanned, THREAD_SEARCH_LIMIT, found)
 
     async def topics(self, entity: Any, limit: int, query: str | None) -> tuple[list[TopicInfo], int, bool]:
         chat_id = utils.get_peer_id(entity)
