@@ -186,9 +186,11 @@ def describe_rpc_error(exc: errors.RPCError) -> str:
     return type(exc).__name__
 
 
-def last_second_before(value: datetime) -> datetime:
+def loose_max_date(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
     whole = value.replace(microsecond=0)
-    return max(whole if value.microsecond else whole - timedelta(seconds=1), FIRST_DATE)
+    return min(whole + timedelta(seconds=2 if value.microsecond else 1), LAST_DATE)
 
 
 def in_dates(message: Any, min_date: datetime | None, max_date: datetime | None) -> bool:
@@ -733,26 +735,28 @@ class TelegramGateway:
 
         async def collect(local: bool) -> tuple[list[Any], bool]:
             result: list[Any] = []
-            scanned = 0
+            scanned = taken = 0
             async for message in self._client.iter_messages(
                 entity,
-                limit=None if local else limit,
+                limit=None if local or max_date is not None else limit,
                 search=query or None,
                 filter=media,
                 from_user=None if local else from_user,
-                offset_date=last_second_before(max_date) if max_date is not None else None,
+                offset_date=loose_max_date(max_date),
+                wait_time=None if local else 0,
             ):
                 too_old = min_date is not None and message.date is not None and message.date < min_date
                 if too_old and entity is not None:
                     break
-                if local:
-                    if scanned >= GLOBAL_SCAN_LIMIT:
-                        return result, True
-                    scanned += 1
-                if not in_dates(message, min_date, max_date) or (local and not sent_by(message, from_user, me)):
+                if scanned >= GLOBAL_SCAN_LIMIT:
+                    return result, True
+                scanned += 1
+                if not in_dates(message, None, max_date):
                     continue
-                result.append(message)
-                if len(result) >= limit:
+                taken += 1
+                if not too_old and (not local or sent_by(message, from_user, me)):
+                    result.append(message)
+                if len(result) >= limit or (not local and taken >= limit):
                     break
             return result, False
 
@@ -781,15 +785,15 @@ class TelegramGateway:
         max_date: datetime | None,
         media: type | None,
     ) -> tuple[list[Any], bool]:
-        async def fetch(page: int, sender: Any) -> list[Any]:
+        async def fetch(page: int, sender: Any, offset_id: int) -> list[Any]:
             result = await self._client(
                 functions.messages.SearchRequest(
                     peer=entity,
                     q=query,
                     filter=media() if media is not None else types.InputMessagesFilterEmpty(),
                     min_date=None,
-                    max_date=last_second_before(max_date) if max_date is not None else None,
-                    offset_id=0,
+                    max_date=loose_max_date(max_date),
+                    offset_id=offset_id,
                     add_offset=0,
                     limit=page,
                     max_id=0,
@@ -805,34 +809,47 @@ class TelegramGateway:
                 message._chat = entity
             return list(result.messages)
 
-        async def first_page(page: int) -> list[Any] | None:
+        async def scan(page: int, sender: Any) -> tuple[list[Any], bool]:
+            fetched: list[Any] = []
+            offset_id = 0
+            while not reached_before(fetched, min_date):
+                counted = sum(1 for m in fetched if in_dates(m, None, max_date))
+                wanted = min(page - counted, page + THREAD_SEARCH_LIMIT - len(fetched))
+                if wanted <= 0:
+                    return fetched, True
+                batch = await fetch(wanted, sender, offset_id)
+                fetched += batch
+                if len(batch) < wanted:
+                    break
+                offset_id = min(m.id for m in batch)
+            return fetched, False
+
+        async def first_scan(page: int) -> tuple[list[Any], bool] | None:
             sender = None
             if from_user is not None:
                 try:
                     sender = await self._client.get_input_entity(from_user)
                 except ValueError:
                     return None
-            return await fetch(page, sender)
-
-        def capped(fetched: list[Any], page: int, found: list[Any]) -> bool:
-            return len(fetched) >= page and len(found) < limit and not reached_before(fetched, min_date)
+            return await scan(page, sender)
 
         page = min(limit, THREAD_SEARCH_LIMIT)
         try:
-            fetched = await self._run("search", lambda: first_page(page))
+            first = await self._run("search", lambda: first_scan(page))
         except SENDER_FILTER_REJECTED as exc:
             if from_user is None or media is None:
                 raise
             reason = f"{type(exc).__name__} with sender and media filter"
         else:
-            if fetched is not None:
+            if first is not None:
+                fetched, more = first
                 found = [m for m in fetched if in_dates(m, min_date, max_date)]
-                return found, capped(fetched, page, found)
+                return found, more and len(found) < limit
             reason = "sender not resolved"
         logger.warning("telegram op=search: %s, filtering sender locally", reason)
-        scanned = await self._run("search", lambda: fetch(THREAD_SEARCH_LIMIT, None))
+        scanned, more = await self._run("search", lambda: scan(THREAD_SEARCH_LIMIT, None))
         found = [m for m in scanned if in_dates(m, min_date, max_date) and sent_by(m, from_user, me)][:limit]
-        return found, capped(scanned, THREAD_SEARCH_LIMIT, found)
+        return found, more and len(found) < limit
 
     async def topics(self, entity: Any, limit: int, query: str | None) -> tuple[list[TopicInfo], int, bool]:
         chat_id = utils.get_peer_id(entity)

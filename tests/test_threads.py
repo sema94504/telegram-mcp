@@ -15,6 +15,7 @@ from conftest import (
     FORUM_ID,
     GROUP,
     GROUP_ID,
+    PHOTO,
     PUBLIC,
     PUBLIC_ID,
     VOICE,
@@ -180,8 +181,8 @@ async def test_search_inside_topic_respects_dates(forum: Harness) -> None:
     assert message_ids(await forum.call("search_messages", **topic, max_date="2026-12-01T12:03:00+00:00")) == [502]
     assert message_ids(await forum.call("search_messages", **topic, min_date="2026-12-01T12:03:00+00:00")) == [503]
     assert forum.client.call_names().count("SearchRequest") == 2
-    last_second = datetime(2026, 12, 1, 12, 2, 59, tzinfo=UTC)
-    assert [(r.min_date, r.max_date) for r in forum.client.requests] == [(None, last_second), (None, None)]
+    second_after = datetime(2026, 12, 1, 12, 3, 1, tzinfo=UTC)
+    assert [(r.min_date, r.max_date) for r in forum.client.requests] == [(None, second_after), (None, None)]
 
 
 def releases_topic() -> FakeChat:
@@ -214,6 +215,61 @@ async def test_search_inside_thread_message_at_max_date_takes_no_result_slot(cha
     assert message_ids(data) == ([503, 502] if chat_id == FORUM_ID else [903, 902])
     assert data["truncated"] is False
     assert "scan_note" not in data
+
+
+def boundary_topic() -> FakeChat:
+    chat = forum_chat()
+    album = {"sender": ALICE, "minutes": 10, "media": PHOTO, "grouped_id": 9, "reply_to": topic_header(501)}
+    chat.messages += [
+        make_message(
+            FORUM, 512, "релиз 1.2", sender=ALICE, minutes=9, seconds=59, media=PHOTO, reply_to=topic_header(501)
+        ),
+        make_message(FORUM, 513, "релиз 1.3", **album),
+        make_message(FORUM, 514, "", **album),
+        make_message(FORUM, 515, "релиз 1.4", sender=ALICE, minutes=10, seconds=1, reply_to=topic_header(501)),
+    ]
+    return chat
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({"query": "релиз"}, [512, 503]),
+        ({}, [512, 503]),
+        ({"media_type": "photo"}, [512]),
+        ({"media_type": "photo", "from_user": 10}, [512]),
+    ],
+    ids=["query", "no_query", "media_filter", "sender_fallback"],
+)
+async def test_search_inside_topic_max_date_excludes_its_own_second_and_keeps_the_one_before(
+    args: dict[str, Any], expected: list[int]
+) -> None:
+    harness = make_harness(FakeTelegramClient([boundary_topic()]))
+    topic = {"chat_id": FORUM_ID, "thread_id": 501, "limit": 2}
+    data = await harness.call("search_messages", **topic, **args, max_date="2026-12-01T12:10:00+00:00")
+    assert message_ids(data) == expected
+    assert data["truncated"] is False
+    assert "scan_note" not in data
+
+
+async def test_search_inside_topic_max_date_with_fraction_keeps_its_own_second() -> None:
+    harness = make_harness(FakeTelegramClient([boundary_topic()]))
+    topic = {"chat_id": FORUM_ID, "thread_id": 501, "limit": 2}
+    data = await harness.call("search_messages", **topic, query="релиз", max_date="2026-12-01T12:10:00.500+00:00")
+    assert message_ids(data) == [513, 512]
+    assert data["truncated"] is False
+
+
+async def test_search_inside_topic_messages_past_max_date_beyond_the_scan_limit_mark_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = make_harness(FakeTelegramClient([boundary_topic()]))
+    monkeypatch.setattr("tg_mcp.telegram.THREAD_SEARCH_LIMIT", 1)
+    topic = {"chat_id": FORUM_ID, "thread_id": 501, "limit": 1}
+    data = await harness.call("search_messages", **topic, max_date="2026-12-01T12:10:00+00:00")
+    assert data["messages"] == []
+    assert data["truncated"] is True
+    assert "scan_note" in data
 
 
 async def test_search_inside_topic_older_messages_on_a_full_page_do_not_mark_truncated() -> None:

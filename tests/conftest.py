@@ -116,6 +116,7 @@ def make_message(
     *,
     sender: Any = None,
     minutes: int = 0,
+    seconds: int = 0,
     media: Any = None,
     reply_to: int | types.MessageReplyHeader | None = None,
     out: bool = False,
@@ -123,7 +124,7 @@ def make_message(
     **fields: Any,
 ) -> Any:
     peer = utils.get_peer(chat)
-    date = BASE + timedelta(minutes=minutes)
+    date = BASE + timedelta(minutes=minutes, seconds=seconds)
     if isinstance(reply_to, int):
         reply_to = types.MessageReplyHeader(reply_to_msg_id=reply_to) if reply_to else None
     if action is not None:
@@ -220,6 +221,11 @@ def matches_filter(message: Any, media_filter: Any) -> bool:
 
 def wire_date(value: datetime) -> datetime:
     return value.replace(microsecond=0)
+
+
+def past_max_date(date: datetime, bound: datetime, *, inclusive: bool) -> bool:
+    edge = wire_date(bound)
+    return date > edge if inclusive else date >= edge
 
 
 def live_min_date(found: list[Any], bound: datetime) -> list[Any]:
@@ -501,10 +507,17 @@ class FakeTelegramClient:
         from_user: int | str | None = None,
         offset_date: datetime | None = None,
         reply_to: int | None = None,
+        wait_time: float | None = None,
     ) -> AsyncIterator[Any]:
         peer = None if entity is None else utils.get_peer_id(entity)
         extra: dict[str, Any] = {"reverse": True} if reverse else {}
-        optional = {"filter": filter, "from_user": from_user, "offset_date": offset_date, "reply_to": reply_to}
+        optional = {
+            "filter": filter,
+            "from_user": from_user,
+            "offset_date": offset_date,
+            "reply_to": reply_to,
+            "wait_time": wait_time,
+        }
         extra.update({key: value for key, value in optional.items() if value is not None})
         self._record(
             "iter_messages", peer=peer, limit=limit, offset_id=offset_id, min_id=min_id, search=search, **extra
@@ -519,6 +532,7 @@ class FakeTelegramClient:
         if from_user is not None and filter is not None and self.filter_from_fails:
             raise self.filter_from_error
         sender = ME.id if from_user == "me" else from_user
+        inclusive = peer is not None and not search
         chats = self.chats.values() if peer is None else [self.chats[peer]]
         pool = [m for c in chats for m in c.messages]
         if reverse:
@@ -537,7 +551,7 @@ class FakeTelegramClient:
                 continue
             if sender is not None and msg.sender_id != sender:
                 continue
-            if offset_date is not None and msg.date > wire_date(offset_date):
+            if offset_date is not None and past_max_date(msg.date, offset_date, inclusive=inclusive):
                 continue
             if reply_to is not None and not in_thread(msg, reply_to):
                 continue
@@ -679,6 +693,8 @@ class FakeTelegramClient:
             raise self.filter_from_error
         found = []
         for msg in sorted(chat.messages, key=lambda m: (m.date, m.id), reverse=True):
+            if request.offset_id and msg.id >= request.offset_id:
+                continue
             if request.top_msg_id is not None and not in_thread(msg, request.top_msg_id):
                 continue
             if request.q and request.q.lower() not in (getattr(msg, "message", None) or "").lower():
@@ -687,7 +703,7 @@ class FakeTelegramClient:
                 continue
             if sender is not None and msg.sender_id != sender:
                 continue
-            if request.max_date is not None and msg.date > wire_date(request.max_date):
+            if request.max_date is not None and past_max_date(msg.date, request.max_date, inclusive=not request.q):
                 continue
             found.append(msg)
         if request.min_date is not None:

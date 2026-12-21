@@ -18,15 +18,17 @@ from conftest import (
     FakeChat,
     FakeTelegramClient,
     Harness,
+    default_chats,
+    forum_chat,
     make_harness,
     make_message,
 )
 from mcp.server.mcpserver.exceptions import ToolError
 from telethon import errors
-from telethon.tl import types
+from telethon.tl import functions, types
 
 from tg_mcp.limits import encode_cursor
-from tg_mcp.telegram import MEDIA_FILTERS
+from tg_mcp.telegram import LAST_DATE, MEDIA_FILTERS
 
 
 def ids(data: dict) -> list[int]:
@@ -234,9 +236,8 @@ async def test_search_global(harness: Harness) -> None:
     data = await harness.call("search_messages", query="deploy")
     assert data["scope"] == "global"
     assert [(m["chat"]["id"], m["id"]) for m in data["messages"]] == [(NEWS_ID, 302), (DEV_ID, 101)]
-    assert ("iter_messages", {"peer": None, "limit": 50, "offset_id": 0, "min_id": 0, "search": "deploy"}) in (
-        harness.client.calls
-    )
+    search = {"peer": None, "limit": 50, "offset_id": 0, "min_id": 0, "search": "deploy", "wait_time": 0}
+    assert ("iter_messages", search) in harness.client.calls
 
 
 async def test_search_in_chat(harness: Harness) -> None:
@@ -268,16 +269,18 @@ async def test_search_date_range_is_inclusive_from_and_exclusive_to(harness: Har
     )
     assert message_ids(data) == [103, 102]
     searches = [kw for name, kw in harness.client.calls if name == "iter_messages"]
-    assert [kw["offset_date"] for kw in searches] == [datetime(2026, 12, 1, 12, 12, 59, tzinfo=UTC)]
+    assert [kw["offset_date"] for kw in searches] == [datetime(2026, 12, 1, 12, 13, 1, tzinfo=UTC)]
 
 
-def photos_up_to(minutes: int) -> FakeTelegramClient:
+def boundary_photos() -> FakeTelegramClient:
     client = FakeTelegramClient()
+    album = {"sender": ALICE, "minutes": 40, "media": PHOTO, "grouped_id": 7}
     client.chats[DEV_ID].messages += [
-        make_message(DEV, 110, "фото один", sender=ALICE, minutes=minutes - 2, media=PHOTO),
-        make_message(DEV, 111, "фото два", sender=ALICE, minutes=minutes - 1, media=PHOTO),
-        make_message(DEV, 112, "фото три", sender=ALICE, minutes=minutes, media=PHOTO),
-        make_message(DEV, 113, "", sender=ALICE, minutes=minutes, media=PHOTO),
+        make_message(DEV, 110, "фото один", sender=ALICE, minutes=38, media=PHOTO),
+        make_message(DEV, 111, "фото два", sender=ALICE, minutes=39, seconds=59, media=PHOTO),
+        make_message(DEV, 112, "фото три", **album),
+        make_message(DEV, 113, "", **album),
+        make_message(DEV, 114, "фото четыре", sender=ALICE, minutes=40, seconds=1, media=PHOTO),
     ]
     return client
 
@@ -287,22 +290,57 @@ def photos_up_to(minutes: int) -> FakeTelegramClient:
     [
         {"chat_id": DEV_ID},
         {"chat_id": DEV_ID, "media_type": "photo"},
+        {"chat_id": DEV_ID, "from_user": 10},
         {"chat_id": DEV_ID, "query": "фото"},
         {"query": "фото"},
+        {"query": "фото", "from_user": 10},
     ],
-    ids=["history", "media_filter", "query", "global"],
+    ids=["history", "media_filter", "sender", "query", "global", "global_sender"],
 )
 async def test_search_message_at_max_date_is_excluded_and_takes_no_result_slot(args: dict[str, Any]) -> None:
-    harness = make_harness(photos_up_to(40))
+    harness = make_harness(boundary_photos())
     data = await harness.call("search_messages", **args, limit=2, max_date="2026-12-01T12:40:00+00:00")
     assert message_ids(data) == [111, 110]
     assert data["truncated"] is False
+    assert "scan_note" not in data
 
 
-async def test_search_max_date_with_fraction_keeps_its_own_second() -> None:
-    harness = make_harness(photos_up_to(40))
-    data = await harness.call("search_messages", chat_id=DEV_ID, limit=2, max_date="2026-12-01T12:40:00.500+00:00")
-    assert message_ids(data) == [113, 112]
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({"chat_id": DEV_ID}, [113, 112]),
+        ({"chat_id": DEV_ID, "media_type": "photo"}, [113, 112]),
+        ({"chat_id": DEV_ID, "query": "фото"}, [112, 111]),
+        ({"query": "фото"}, [112, 111]),
+    ],
+    ids=["history", "media_filter", "query", "global"],
+)
+async def test_search_max_date_with_fraction_keeps_its_own_second(args: dict[str, Any], expected: list[int]) -> None:
+    harness = make_harness(boundary_photos())
+    data = await harness.call("search_messages", **args, limit=2, max_date="2026-12-01T12:40:00.500+00:00")
+    assert message_ids(data) == expected
+    assert data["truncated"] is False
+
+
+async def test_search_messages_past_max_date_beyond_the_scan_cap_mark_truncated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = make_harness(boundary_photos())
+    monkeypatch.setattr("tg_mcp.telegram.GLOBAL_SCAN_LIMIT", 2)
+    data = await harness.call("search_messages", chat_id=DEV_ID, limit=2, max_date="2026-12-01T12:40:00+00:00")
+    assert data["messages"] == []
+    assert data["truncated"] is True
+    assert "scan_note" in data
+
+
+@pytest.mark.parametrize("max_date", ["2038-01-19T03:14:07+00:00", "2038-01-19T03:14:06.500+00:00"])
+async def test_search_max_date_sent_to_telegram_stays_in_its_date_range(max_date: str) -> None:
+    harness = make_harness(FakeTelegramClient([*default_chats(), forum_chat()]))
+    await harness.call("search_messages", chat_id=DEV_ID, max_date=max_date)
+    await harness.call("search_messages", chat_id=FORUM_ID, thread_id=501, max_date=max_date)
+    searches = [kw["offset_date"] for name, kw in harness.client.calls if name == "iter_messages"]
+    threads = [r.max_date for r in harness.client.requests if isinstance(r, functions.messages.SearchRequest)]
+    assert searches == threads == [LAST_DATE]
 
 
 async def test_search_requires_query_or_filter(harness: Harness) -> None:
