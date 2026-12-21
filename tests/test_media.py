@@ -600,8 +600,31 @@ async def test_transcription_still_pending_is_not_an_error() -> None:
     data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
     assert data["status"] == "pending"
     assert "повторите" in data["hint"]
-    assert sum(h.sleep.calls) <= 10.0
-    assert h.client.call_names().count("TranscribeAudioRequest") <= 6
+    assert sum(h.sleep.calls) == 20.0
+    assert h.client.call_names().count("TranscribeAudioRequest") == 11
+
+
+async def test_transcription_ready_after_ten_seconds_is_awaited_in_the_same_call() -> None:
+    h = media_harness(VOICE, transcripts={1: [("", True)] * 6 + [("готово", False)]})
+    data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert (data["status"], data["text"]) == ("done", "готово")
+    assert sum(h.sleep.calls) == 12.0
+
+
+async def test_transcription_polling_stops_at_the_call_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tg_mcp.telegram.TRANSCRIBE_POLL_INTERVAL", 0.05)
+    h = media_harness(VOICE, transcripts={1: [("", True)]}, tool_timeout=1.0)
+
+    async def sleep(seconds: float) -> None:
+        h.sleep.calls.append(seconds)
+        await asyncio.sleep(seconds)
+
+    h.gateway._sleep = sleep
+    started = time.monotonic()
+    data = await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert data["status"] == "pending"
+    assert time.monotonic() - started < 1.0
+    assert 0 < len(h.sleep.calls) < 20
 
 
 @pytest.mark.parametrize(("tool_timeout", "status", "sleeps"), [(2.0, "pending", []), (3.0, "done", [2.0])])
