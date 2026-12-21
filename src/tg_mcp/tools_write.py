@@ -173,7 +173,8 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
                     f"Текст сообщения {message_id} длиннее MAX_TEXT_CHARS={max_text}: Claude видел его обрезанным, "
                     "правка потеряла бы конец. Увеличьте MAX_TEXT_CHARS"
                 )
-            edited = await gateway.edit(entity, message.id, body, entities)
+            preview = isinstance(message.media, types.MessageMediaWebPage)
+            edited = await gateway.edit(entity, message.id, body, entities, link_preview=preview)
             result = write_result(message if edited is None else edited, entity)
             return {"chat": chat_ref(entity), "edited": result}, 1
 

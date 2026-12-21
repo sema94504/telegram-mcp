@@ -4,6 +4,7 @@ import asyncio
 import copy
 import dataclasses
 import json
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -215,6 +216,18 @@ def matches_filter(message: Any, media_filter: Any) -> bool:
     if kind is types.InputMessagesFilterDocument:
         return attributes is not None and not any(isinstance(a, NOT_PLAIN_DOCUMENT) for a in attributes)
     raise AssertionError(f"unsupported filter {kind.__name__}")
+
+
+def first_url(text: str, entities: list[Any]) -> str | None:
+    for entity in entities:
+        if isinstance(entity, types.MessageEntityTextUrl):
+            return entity.url
+    found = re.search(r"https?://\S+", text)
+    return found.group(0) if found else None
+
+
+def web_page(message: Any) -> bool:
+    return isinstance(getattr(message, "media", None), types.MessageMediaWebPage)
 
 
 def in_thread(message: Any, top_id: int) -> bool:
@@ -719,6 +732,7 @@ class FakeTelegramClient:
         text: str,
         *,
         formatting_entities: list[Any] | None = None,
+        link_preview: bool = True,
         **kwargs: Any,
     ) -> Any:
         assert formatting_entities is not None
@@ -731,6 +745,11 @@ class FakeTelegramClient:
         target.message = text
         target.entities = formatting_entities
         target.edit_date = BASE + timedelta(minutes=90)
+        url = first_url(text, formatting_entities)
+        if not link_preview and isinstance(target.media, types.MessageMediaWebPage):
+            target.media = None
+        elif link_preview and url is not None and (target.media is None or web_page(target)):
+            target.media = types.MessageMediaWebPage(webpage=types.WebPageEmpty(id=3, url=url))
         return target
 
     async def delete_messages(self, entity: Any, message_ids: list[int], *, revoke: bool = True) -> Any:

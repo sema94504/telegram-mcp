@@ -631,11 +631,13 @@ class TelegramGateway:
             raise SendUnconfirmed()
         return sent
 
-    async def edit(self, entity: Any, message_id: int, text: str, entities: list[Any]) -> Any:
+    async def edit(self, entity: Any, message_id: int, text: str, entities: list[Any], *, link_preview: bool) -> Any:
         entities = await self._with_mentions(entities)
         return await self._run(
             "edit_message",
-            lambda: self._client.edit_message(entity, message_id, text, formatting_entities=entities),
+            lambda: self._client.edit_message(
+                entity, message_id, text, formatting_entities=entities, link_preview=link_preview
+            ),
         )
 
     async def save_draft(self, entity: Any, text: str, entities: list[Any], *, reply_to: int | None = None) -> None:

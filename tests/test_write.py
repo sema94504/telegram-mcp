@@ -418,6 +418,24 @@ async def test_edit_plain_keeps_literal_delimiters(full: Harness) -> None:
     assert (edited.message, edited.entities or []) == ("**не жирный**", [])
 
 
+async def test_edit_does_not_add_a_link_preview_the_original_had_no(full: Harness) -> None:
+    data = await full.call("edit_message", chat_id=ALICE_ID, message_id=2, text="см. https://example.com/")
+    edited = next(m for m in full.client.chats[ALICE_ID].messages if m.id == 2)
+    assert edited.message == "см. https://example.com/"
+    assert edited.media is None
+    assert data["edited"]["id"] == 2
+
+
+async def test_edit_keeps_the_link_preview_of_the_original(full: Harness) -> None:
+    preview = types.MessageMediaWebPage(webpage=types.WebPageEmpty(id=5, url="https://e.x/a"))
+    chat = full.client.chats[ALICE_ID]
+    chat.messages.append(make_message(ALICE, 6, "https://e.x/a", sender=ME, minutes=6, out=True, media=preview))
+    await full.call("edit_message", chat_id=ALICE_ID, message_id=6, text="https://e.x/b")
+    edited = next(m for m in chat.messages if m.id == 6)
+    assert isinstance(edited.media, types.MessageMediaWebPage)
+    assert edited.media.webpage.url == "https://e.x/b"
+
+
 async def test_edit_foreign_message_is_refused_before_telegram(full: Harness) -> None:
     with pytest.raises(ToolError, match="нельзя изменить.*чужое"):
         await full.call("edit_message", chat_id=ALICE_ID, message_id=3, text="x")
