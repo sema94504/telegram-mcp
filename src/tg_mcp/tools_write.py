@@ -12,6 +12,7 @@ from tg_mcp.limits import MAX_DELETE_IDS, MAX_MESSAGE_CHARS
 from tg_mcp.serializers import (
     chat_ref,
     has_markdown,
+    in_thread,
     lost_formatting,
     parse_text,
     render_text,
@@ -33,7 +34,10 @@ FORMAT_HELP = (
     "markdown - разметка, как в текстах get_messages: **жирный**, __курсив__, ~~зачёркнутый~~, `код`, "
     "```блок```, [текст](url); plain - текст как есть"
 )
-REPLY_HELP = "Ответить на сообщение с этим id из этого чата (с thread_id поста канала - из группы обсуждения)"
+REPLY_HELP = (
+    "Ответить на сообщение с этим id из этого чата; вместе с thread_id - только на сообщение этой ветки "
+    "(у поста канала - из группы обсуждения)"
+)
 THREAD_HELP = "Тема форума (id из list_topics, 1 - общая тема) или пост канала (id поста) для комментария"
 DRAFT_TEXT_HELP = f"Текст черновика, до {MAX_MESSAGE_CHARS} символов после разбора разметки; пустой - очистить черновик"
 DRAFT_REPLY_HELP = "Черновик ответа на сообщение с этим id из этого чата"
@@ -122,6 +126,11 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
                 in_forum = thread.channel is None and getattr(entity, "forum", False)
                 if target is None and not (in_forum and thread.top_id == GENERAL_TOPIC_ID):
                     target = thread.top_id
+                if reply_to is not None and not in_thread(await gateway.message(entity, reply_to), thread):
+                    raise ToolError(
+                        f"Сообщение {reply_to} не из ветки thread_id={thread_id}: "
+                        "возьмите reply_to из get_messages с этим thread_id"
+                    )
             message = await gateway.send(entity, body, entities, reply_to=target)
             fields["sent_id"] = message.id
             return {"chat": chat_ref(entity), "sent": write_result(message, entity, thread), **payload}, 1
@@ -242,7 +251,8 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             f"text до {MAX_MESSAGE_CHARS} символов после разбора разметки, длиннее - ошибка: разбей на несколько. "
             "format=markdown (по умолчанию) - тот же диалект, что в текстах get_messages "
             "(одиночные _ и * остаются как есть); plain - отправить текст как есть. "
-            "reply_to - ответ на сообщение этого чата. thread_id - в тему форума (id из list_topics, 1 - общая тема) "
+            "reply_to - ответ на сообщение этого чата, вместе с thread_id - на сообщение этой же ветки. "
+            "thread_id - в тему форума (id из list_topics, 1 - общая тема) "
             "или комментарием к посту канала (id поста): комментарий уходит в группу обсуждения, "
             "chat в ответе - она, рядом channel и post_id. Ответ: sent - id, date и link отправленного. "
             "Если ошибка говорит, что сообщение могло уйти, повторный вызов может его продублировать: "

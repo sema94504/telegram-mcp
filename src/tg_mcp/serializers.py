@@ -219,6 +219,17 @@ def topic_id(message: Any, chat: Any) -> int | None:
     return None
 
 
+def in_thread(message: Any, thread: ThreadRef) -> bool:
+    if message.id == thread.top_id:
+        return True
+    if thread.channel is None and getattr(thread.entity, "forum", False):
+        return topic_id(message, thread.entity) == thread.top_id
+    reply = getattr(message, "reply_to", None)
+    if not isinstance(reply, types.MessageReplyHeader):
+        return False
+    return (reply.reply_to_top_id or reply.reply_to_msg_id) == thread.top_id
+
+
 def _reply_to(message: Any) -> int | None:
     reply = getattr(message, "reply_to", None)
     if isinstance(reply, types.MessageReplyHeader) and reply.forum_topic and reply.reply_to_top_id is None:

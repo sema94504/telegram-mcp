@@ -13,7 +13,9 @@ from conftest import (
     DEV,
     DEV_ID,
     FAMILY_ID,
+    FORUM,
     FORUM_ID,
+    GROUP,
     GROUP_ID,
     ME,
     OWNED,
@@ -27,6 +29,7 @@ from conftest import (
     make_harness,
     make_message,
     make_pdf,
+    topic_header,
 )
 from mcp.server.mcpserver.exceptions import ToolError
 from telethon import errors
@@ -148,6 +151,69 @@ async def test_send_reply_inside_thread_goes_as_is(full: Harness) -> None:
     await full.call("send_message", chat_id=BLOG_ID, text="ответ на коммент", thread_id=801, reply_to=902)
     sends = [(kw["peer"], kw["reply_to"]) for name, kw in full.client.calls if name == "send_message"]
     assert sends == [(FORUM_ID, 502), (GROUP_ID, 902)]
+
+
+@pytest.fixture
+def threads(full: Harness) -> Harness:
+    full.client.chats[FORUM_ID].messages += [
+        make_message(FORUM, 1, action=types.MessageActionChannelCreate(title="Forum")),
+        make_message(FORUM, 504, "ответ в теме", sender=ALICE, minutes=6, reply_to=topic_header(501, reply_to=502)),
+        make_message(FORUM, 505, "в общей теме", sender=ALICE, minutes=6),
+        make_message(FORUM, 506, "ответ в общей теме", sender=ALICE, minutes=6, reply_to=505),
+    ]
+    nested = types.MessageReplyHeader(reply_to_msg_id=902, reply_to_top_id=901)
+    full.client.chats[GROUP_ID].messages += [
+        make_message(GROUP, 904, "ответ на коммент", sender=ALICE, minutes=34, reply_to=nested),
+        make_message(GROUP, 907, "без ветки", sender=ALICE, minutes=35),
+        make_message(GROUP, 908, "другая ветка", sender=ALICE, minutes=36, reply_to=907),
+    ]
+    full.client.chats[DEV_ID].messages.append(make_message(DEV, 106, "ответ", sender=ALICE, minutes=15, reply_to=101))
+    return full
+
+
+@pytest.mark.parametrize(
+    ("chat_id", "thread_id", "reply_to"),
+    [
+        (FORUM_ID, 501, 501),
+        (FORUM_ID, 501, 503),
+        (FORUM_ID, 501, 504),
+        (FORUM_ID, 1, 1),
+        (FORUM_ID, 1, 505),
+        (FORUM_ID, 1, 506),
+        (BLOG_ID, 801, 901),
+        (BLOG_ID, 801, 903),
+        (BLOG_ID, 801, 904),
+        (DEV_ID, 101, 101),
+        (DEV_ID, 101, 106),
+    ],
+)
+async def test_send_reply_from_the_same_thread_is_sent(
+    threads: Harness, chat_id: int, thread_id: int, reply_to: int
+) -> None:
+    await threads.call("send_message", chat_id=chat_id, text="ок", thread_id=thread_id, reply_to=reply_to)
+    assert [kw["reply_to"] for name, kw in threads.client.calls if name == "send_message"] == [reply_to]
+
+
+@pytest.mark.parametrize(
+    ("chat_id", "thread_id", "reply_to", "error"),
+    [
+        (FORUM_ID, 501, 511, "Сообщение 511 не из ветки thread_id=501"),
+        (FORUM_ID, 501, 510, "Сообщение 510 не из ветки thread_id=501"),
+        (FORUM_ID, 501, 505, "Сообщение 505 не из ветки thread_id=501"),
+        (FORUM_ID, 1, 502, "Сообщение 502 не из ветки thread_id=1"),
+        (FORUM_ID, 501, 999, "не найдено"),
+        (BLOG_ID, 801, 907, "Сообщение 907 не из ветки thread_id=801"),
+        (BLOG_ID, 801, 908, "Сообщение 908 не из ветки thread_id=801"),
+        (BLOG_ID, 801, 999, "не найдено"),
+        (DEV_ID, 101, 103, "Сообщение 103 не из ветки thread_id=101"),
+    ],
+)
+async def test_send_reply_from_another_thread_is_refused(
+    threads: Harness, chat_id: int, thread_id: int, reply_to: int, error: str
+) -> None:
+    with pytest.raises(ToolError, match=error):
+        await threads.call("send_message", chat_id=chat_id, text="ок", thread_id=thread_id, reply_to=reply_to)
+    assert threads.client.write_calls() == []
 
 
 async def test_send_comment_links_to_the_channel_post(full: Harness) -> None:
