@@ -209,6 +209,56 @@ async def test_send_failure_after_request_says_it_may_have_gone(
     assert client.write_calls() == ["send_message"]
 
 
+def type_not_found() -> Exception:
+    return errors.TypeNotFoundError(0x12345678, b"secret text")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        type_not_found(),
+        asyncio.IncompleteReadError(b"", 4),
+        errors.BadMessageError(None, 32),
+        errors.SecurityError("Server replied with a wrong session ID"),
+        ValueError("Could not find the message"),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+async def test_send_unexpected_failure_after_request_says_it_may_have_gone(
+    error: Exception, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = FakeTelegramClient()
+    client.op_errors["send_message"] = error
+    harness = make_harness(client)
+    with caplog.at_level("INFO"):
+        assert await send_error(harness) == f"Telegram не подтвердил отправку: {MAY_HAVE_GONE}"
+    assert client.write_calls() == ["send_message"]
+    assert type(error).__name__ in caplog.text
+    assert "secret text" not in caplog.text
+    assert "replied with a wrong" not in caplog.text
+
+
+async def test_send_refused_by_telegram_did_not_go() -> None:
+    client = FakeTelegramClient()
+    client.op_errors["send_message"] = errors.ChatWriteForbiddenError(request=None)
+    assert await send_error(make_harness(client)) == "Telegram вернул ошибку ChatWriteForbiddenError"
+
+
+async def test_unexpected_failure_before_the_send_request_is_an_internal_error() -> None:
+    client = FakeTelegramClient()
+    client.op_errors["get_input_entity"] = type_not_found()
+    harness = make_harness(client)
+    with pytest.raises(ToolError, match="Внутренняя ошибка сервера"):
+        await harness.call("send_message", chat_id=ALICE_ID, text="[Alice](tg://user?id=10)")
+    assert client.write_calls() == []
+
+
+async def test_edit_unexpected_failure_stays_an_internal_error(full: Harness) -> None:
+    full.client.op_errors["edit_message"] = type_not_found()
+    with pytest.raises(ToolError, match="Внутренняя ошибка сервера"):
+        await full.call("edit_message", chat_id=ALICE_ID, message_id=2, text="ок")
+
+
 async def test_send_in_flight_when_session_is_invalidated_may_have_gone() -> None:
     client = FakeTelegramClient()
     client.hang.add("send_message")

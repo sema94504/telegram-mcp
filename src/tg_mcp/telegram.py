@@ -649,6 +649,13 @@ class TelegramGateway:
             if not budget.send_issued:
                 raise
             raise SessionInvalidAfterSend() from None
+        except (errors.RPCError, GatewayError):
+            raise
+        except Exception as exc:
+            if not budget.send_issued:
+                raise
+            logger.warning("telegram op=send_message: no usable answer (%s)", type(exc).__name__)
+            raise SendUnconfirmed() from None
         if sent is None:
             raise SendUnconfirmed()
         return sent
