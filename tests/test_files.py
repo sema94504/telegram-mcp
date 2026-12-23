@@ -233,6 +233,26 @@ def test_the_oldest_link_gives_way_to_a_new_one() -> None:
     assert all(links.find(t) is not None for t in tokens[1:])
 
 
+def test_a_link_in_use_outlives_older_idle_ones() -> None:
+    links = FileLinks(Clock())
+    first = links.issue(DEV_ID, 0, some_file())
+    link = links.find(first)
+    assert link is not None
+    with links.downloading(link):
+        others = [links.issue(DEV_ID, i, some_file()) for i in range(1, MAX_LINKS + 1)]
+        assert links.find(first) is link
+        assert links.find(others[0]) is None
+        assert all(links.find(t) is not None for t in others[1:])
+
+
+async def test_curl_hint_downloads_into_a_new_directory() -> None:
+    tools = {t.name: t for t in await link_harness(None).mcp.list_tools()}
+    hint = tools["get_file_link"].description or ""
+    assert "d=$(mktemp -d)" in hint
+    assert '-o "$d/<file_name>"' in hint
+    assert "-o '" not in hint
+
+
 def test_expired_links_are_dropped_before_live_ones() -> None:
     clock = Clock()
     links = FileLinks(clock)
