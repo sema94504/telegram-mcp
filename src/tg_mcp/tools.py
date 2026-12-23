@@ -6,7 +6,6 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
-from telethon import errors
 
 from tg_mcp.config import Settings
 from tg_mcp.limits import (
@@ -38,6 +37,7 @@ from tg_mcp.telegram import (
     ThreadRef,
 )
 from tg_mcp.tool_runtime import (
+    CHAT_ERRORS,
     CHAT_ID_HELP,
     INTERRUPTIONS,
     READ_ONLY,
@@ -140,13 +140,13 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
             try:
                 async with gateway.soft_deadline():
                     messages, more = await fetch(dialog)
+            except CHAT_ERRORS as exc:
+                failed.append({**refs[index], "error": chat_error(tool, dialog.id, exc)})
+                continue
             except INTERRUPTIONS as exc:
                 notice = interruption(tool, exc, timeout)
                 stop = index
                 break
-            except errors.RPCError as exc:
-                failed.append({**refs[index], "error": chat_error(tool, dialog.id, exc)})
-                continue
             block: dict[str, Any] = {"chat": chat_ref(dialog.entity), **head(dialog), "messages": []}
             if more:
                 block["truncated"] = True
@@ -362,13 +362,13 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
                             capped = capped or chat_capped
                     except ChatNotFound:
                         missing.append(allowed_id)
+                    except CHAT_ERRORS as exc:
+                        failed.append({"id": allowed_id, "error": chat_error("search_messages", allowed_id, exc)})
+                        not_searched.append(allowed_id)
                     except INTERRUPTIONS as exc:
                         payload.update(interruption("search_messages", exc, timeout))
                         not_searched.extend(pending[index:])
                         break
-                    except errors.RPCError as exc:
-                        failed.append({"id": allowed_id, "error": chat_error("search_messages", allowed_id, exc)})
-                        not_searched.append(allowed_id)
                 messages.sort(key=lambda m: m.date or EPOCH, reverse=True)
                 messages = messages[:effective]
                 if missing:

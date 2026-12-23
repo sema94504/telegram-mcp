@@ -16,6 +16,7 @@ from tg_mcp.telegram import (
     RateLimited,
     RequestTimeout,
     TelegramGateway,
+    TelegramServerError,
     TelegramUnavailable,
     describe_rpc_error,
 )
@@ -30,6 +31,7 @@ MAX_MESSAGE_ID = 2**31 - 1
 Payload = tuple[dict[str, Any], int]
 
 INTERRUPTIONS = (RateLimited, RequestTimeout, TelegramUnavailable, TimeoutError)
+CHAT_ERRORS = (errors.RPCError, TelegramServerError)
 
 
 def parse_since(value: str | None, name: str = "since") -> datetime | None:
@@ -67,7 +69,10 @@ def interruption(tool: str, exc: BaseException, timeout: float) -> dict[str, Any
     return info
 
 
-def chat_error(tool: str, chat_id: int, exc: errors.RPCError) -> str:
+def chat_error(tool: str, chat_id: int, exc: errors.RPCError | TelegramServerError) -> str:
+    if isinstance(exc, TelegramServerError):
+        logger.warning("tool=%s chat_id=%s error=%s: skipping chat", tool, chat_id, type(exc).__name__)
+        return str(exc)
     code = describe_rpc_error(exc)
     logger.warning("tool=%s chat_id=%s error=rpc:%s: skipping chat", tool, chat_id, code)
     return code

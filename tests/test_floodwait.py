@@ -206,12 +206,43 @@ async def test_telegram_server_failure_is_retryable_not_internal_or_not_found(
     assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
 
 
-async def test_get_unread_returns_partial_result_when_telegram_server_fails() -> None:
+SERVER_FAILURE = "Сбой на стороне Telegram: запрос не выполнен, повторите позже"
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "returned"),
+    [
+        ("get_unread", {}, [NEWS_ID, ALICE_ID]),
+        ("get_recent", {"since": SINCE}, [NEWS_ID, FAMILY_ID, ALICE_ID]),
+    ],
+)
+async def test_chat_with_telegram_server_failure_is_skipped_and_others_are_returned(
+    tool: str, args: dict[str, str], returned: list[int]
+) -> None:
     harness = make_harness()
     harness.client.peer_errors[DEV_ID] = ValueError("Request was unsuccessful 5 time(s)")
-    data = await harness.call("get_unread")
-    assert [c["chat"]["id"] for c in data["chats"]] == [NEWS_ID]
-    assert "Сбой на стороне Telegram" in data["interrupted"]
+    data = await harness.call(tool, **args)
+    assert [c["chat"]["id"] for c in data["chats"]] == returned
+    assert [(c["id"], c["error"]) for c in data["skipped_chats"]] == [(DEV_ID, SERVER_FAILURE)]
+    assert data["truncated"] is True
+    assert "interrupted" not in data
+
+
+async def test_search_over_allowed_chats_goes_on_after_telegram_server_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    harness = make_harness(ALLOWED_CHATS=f"{ALICE_ID},{DEV_ID},{NEWS_ID}")
+    harness.client.peer_errors[DEV_ID] = ValueError("Request was unsuccessful 5 time(s)")
+    with caplog.at_level(logging.WARNING, logger="tg_mcp"):
+        data = await harness.call("search_messages", query="deploy")
+    assert [m["id"] for m in data["messages"]] == [302]
+    assert data["not_searched_chat_ids"] == [DEV_ID]
+    assert data["chat_errors"] == [{"id": DEV_ID, "error": SERVER_FAILURE}]
+    assert data["truncated"] is True
+    assert "interrupted" not in data
+    searched = [kw["peer"] for name, kw in harness.client.calls if name == "iter_messages"]
+    assert searched == [NEWS_ID, ALICE_ID]
+    assert f"tool=search_messages chat_id={DEV_ID} error=TelegramServerError: skipping chat" in caplog.messages
 
 
 async def test_get_unread_returns_partial_result_when_connection_is_lost() -> None:
