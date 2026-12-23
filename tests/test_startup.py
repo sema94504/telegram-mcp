@@ -1,8 +1,12 @@
+from typing import Any
+
 import pytest
-from conftest import INITIALIZE, MCP_HEADERS, SECRET, FakeTelegramClient, http_client, rpc
+import uvicorn
+from conftest import INITIALIZE, MCP_HEADERS, SECRET, FakeTelegramClient, http_client, make_env, rpc
 from telethon import errors
 
-from tg_mcp.config import Settings
+from tg_mcp import __main__ as entry
+from tg_mcp.config import Settings, load_settings
 from tg_mcp.telegram import StartupError, TelegramGateway, create_client
 
 
@@ -141,3 +145,13 @@ def test_client_is_configured_for_read_only_use() -> None:
     client = create_client(settings)
     assert client.flood_sleep_threshold == 0
     assert client.is_connected() is False
+
+
+def test_a_running_download_does_not_hold_the_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    options: dict[str, Any] = {}
+    monkeypatch.setattr(entry, "load_settings", lambda: load_settings(make_env()))
+    monkeypatch.setattr(entry, "setup_logging", lambda *args: None)
+    monkeypatch.setattr(entry, "create_client", lambda settings: FakeTelegramClient())
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kwargs: options.update(kwargs))
+    assert entry.main() == 0
+    assert 0 < options["timeout_graceful_shutdown"] < 10

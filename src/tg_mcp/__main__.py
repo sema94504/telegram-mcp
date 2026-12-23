@@ -11,6 +11,8 @@ from tg_mcp.config import ConfigError, load_settings
 from tg_mcp.logging_setup import setup_logging
 from tg_mcp.telegram import StartupError, TelegramGateway, create_client
 
+SHUTDOWN_TIMEOUT = 5
+
 
 def main() -> int:
     try:
@@ -44,6 +46,7 @@ def main() -> int:
         lifespan="on",
         server_header=False,
         proxy_headers=False,
+        timeout_graceful_shutdown=SHUTDOWN_TIMEOUT,
     )
     return 0
 
