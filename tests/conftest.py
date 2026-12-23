@@ -562,11 +562,6 @@ class FakeTelegramClient:
             produced += 1
             yield msg
 
-    async def get_me(self) -> Any:
-        self._record("get_me")
-        await self._enter("get_me")
-        return ME
-
     async def get_input_entity(self, peer: int | str) -> Any:
         self._record("get_input_entity", peer=peer)
         await self._enter("get_input_entity")
@@ -624,6 +619,9 @@ class FakeTelegramClient:
             if not self.authorized:
                 raise errors.AuthKeyUnregisteredError(request=None)
             return types.updates.State(pts=1, qts=0, date=BASE, seq=0, unread_count=0)
+        if isinstance(request, functions.users.GetUsersRequest):
+            assert request.id == [types.InputUserSelf()]
+            return [ME]
         if isinstance(request, functions.users.GetFullUserRequest):
             chat = self.chats[utils.get_peer_id(request.id)]
             return SimpleNamespace(full_user=SimpleNamespace(about=chat.about))

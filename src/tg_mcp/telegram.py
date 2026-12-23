@@ -727,7 +727,8 @@ class TelegramGateway:
 
     async def self_id(self) -> int:
         if self._self_id is None:
-            me = await self._run("get_me", lambda: self._client.get_me())
+            request = functions.users.GetUsersRequest([types.InputUserSelf()])
+            (me,) = await self._run("get_users", lambda: self._client(request))
             self._self_id = int(me.id)
         return self._self_id
 

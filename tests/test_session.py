@@ -115,6 +115,22 @@ async def test_revoked_session_fails_other_multi_chat_tools_as_a_whole(
     assert alerts == ["SessionRevokedError"]
 
 
+async def test_revoked_session_found_while_asking_for_own_id_is_reported() -> None:
+    alerts, on_invalid = recorder()
+    h = make_harness(on_session_invalid=on_invalid)
+    h.client.op_errors["GetUsersRequest"] = errors.SessionRevokedError(request=None)
+    with pytest.raises(ToolError, match="login.py"):
+        await h.call("search_messages", query="deploy", chat_id=DEV_ID, from_user="me")
+    assert alerts == ["SessionRevokedError"]
+    assert h.gateway.session_error == "SessionRevokedError"
+
+
+async def test_own_id_is_asked_once() -> None:
+    h = make_harness()
+    assert [await h.gateway.self_id(), await h.gateway.self_id()] == [1, 1]
+    assert h.client.call_names() == ["GetUsersRequest"]
+
+
 async def test_concurrent_calls_send_one_alert() -> None:
     alerts, on_invalid = recorder()
     h = make_harness(on_session_invalid=on_invalid)
