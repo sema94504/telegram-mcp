@@ -69,7 +69,8 @@ class FileLinks:
     def issue(self, chat_id: int, message_id: int, file: MediaFile) -> str:
         self._links = {token: link for token, link in self._links.items() if self._is_live(link)}
         while len(self._links) >= MAX_LINKS:
-            del self._links[next(iter(self._links))]
+            idle = (token for token, link in self._links.items() if not link.downloads)
+            del self._links[next(idle, next(iter(self._links)))]
         now = self._clock()
         token = secrets.token_urlsafe(32)
         self._links[token] = FileLink(chat_id, message_id, file, issued_at=now, expires_at=now + LINK_TTL)
