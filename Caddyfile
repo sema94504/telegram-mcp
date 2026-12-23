@@ -1,7 +1,8 @@
 {
-	# Error entries (e.g. 502 while the app restarts) contain the request URI with the secret.
+	# Error entries (502 while the app restarts, a file download that broke off) contain the request URI
+	# with the secret or the file link token.
 	log {
-		exclude http.log.error
+		exclude http.log.error http.handlers.reverse_proxy
 	}
 }
 
@@ -9,7 +10,11 @@
 	# Access log is intentionally not enabled: the request path contains the secret.
 
 	# Optional: only Anthropic connector egress IPs. MCP Inspector from other hosts stops working.
-	# @not_anthropic not remote_ip 160.79.104.0/21 153.61.216.0/21
+	# File links stay open to everyone: they are downloaded by curl or a browser.
+	# @not_anthropic {
+	# 	not remote_ip 160.79.104.0/21 153.61.216.0/21
+	# 	not path /files/*
+	# }
 	# respond @not_anthropic 404
 
 	reverse_proxy app:8000 {
