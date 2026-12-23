@@ -324,6 +324,84 @@ async def test_search_inside_topic_follow_up_page_returns_at_most_100_and_marks_
     assert search_limits(harness.client) == [100, 20]
 
 
+def long_topic(count: int, **fields: Any) -> FakeTelegramClient:
+    chat = forum_chat()
+    chat.messages += [
+        make_message(FORUM, 600 + i, f"релиз 2.{i}", minutes=10 + i, reply_to=topic_header(501), **fields)
+        for i in range(count)
+    ]
+    return FakeTelegramClient([chat])
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(50, [*range(629, 599, -1), 503, 502]), (32, [*range(629, 599, -1), 503, 502]), (25, [*range(629, 604, -1)])],
+)
+async def test_search_inside_topic_goes_on_after_a_short_page(limit: int, expected: list[int]) -> None:
+    client = long_topic(30, sender=ALICE)
+    client.search_page_cap = 7
+    harness = make_harness(client)
+    data = await harness.call("search_messages", query="релиз", chat_id=FORUM_ID, thread_id=501, limit=limit)
+    assert message_ids(data) == expected
+    assert data["truncated"] is False
+    assert "scan_note" not in data
+    assert len(search_limits(client)) == -(-len(expected) // 7)
+
+
+async def test_search_inside_topic_local_sender_scan_goes_on_after_a_short_page() -> None:
+    client = long_topic(30, sender=ALICE)
+    client.chats[FORUM_ID].messages.append(
+        make_message(FORUM, 504, "релиз от Боба", sender=STRANGER, minutes=6, reply_to=topic_header(501))
+    )
+    client.search_page_cap = 20
+    harness = make_harness(client)
+    data = await harness.call("search_messages", query="релиз", chat_id=FORUM_ID, thread_id=501, from_user=77)
+    assert message_ids(data) == [504]
+    assert data["truncated"] is False
+
+
+async def test_search_inside_topic_costs_one_more_request_when_count_ignores_max_date() -> None:
+    harness = make_harness(FakeTelegramClient([releases_topic()]))
+    topic = {"query": "релиз", "chat_id": FORUM_ID, "thread_id": 501}
+    data = await harness.call("search_messages", **topic, max_date="2026-12-01T12:10:00+00:00")
+    assert message_ids(data) == [503, 502]
+    assert data["truncated"] is False
+    assert len(search_limits(harness.client)) == 2
+
+
+async def test_search_inside_topic_answer_without_count_is_complete() -> None:
+    client = long_topic(3, sender=ALICE)
+    search = client._search
+
+    def complete(request: Any) -> Any:
+        result = search(request)
+        del result.count
+        return result
+
+    client._search = complete
+    data = await make_harness(client).call("search_messages", query="релиз", chat_id=FORUM_ID, thread_id=501)
+    assert message_ids(data) == [602, 601, 600, 503, 502]
+    assert data["truncated"] is False
+    assert len(search_limits(client)) == 1
+
+
+async def test_search_inside_topic_stops_when_telegram_repeats_a_page() -> None:
+    client = long_topic(30, sender=ALICE)
+    client.search_page_cap = 7
+    search = client._search
+
+    def repeated(request: Any) -> Any:
+        request.offset_id = 0
+        return search(request)
+
+    client._search = repeated
+    data = await make_harness(client).call("search_messages", query="релиз", chat_id=FORUM_ID, thread_id=501)
+    assert message_ids(data) == [*range(629, 622, -1)]
+    assert data["truncated"] is True
+    assert "scan_note" in data
+    assert len(search_limits(client)) == 2
+
+
 async def test_search_inside_topic_older_messages_on_a_full_page_do_not_mark_truncated() -> None:
     harness = make_harness(FakeTelegramClient([releases_topic()]))
     topic = {"query": "релиз", "chat_id": FORUM_ID, "thread_id": 501}
@@ -336,6 +414,7 @@ async def test_search_inside_topic_older_messages_on_a_full_page_do_not_mark_tru
 async def test_thread_sender_scan_that_reaches_min_date_is_complete(monkeypatch: pytest.MonkeyPatch) -> None:
     chat = forum_chat()
     chat.messages += [
+        make_message(FORUM, 518, "", sender=BOT, minutes=12, media=VOICE, reply_to=topic_header(501)),
         make_message(FORUM, 519, "", sender=BOT, minutes=15, media=VOICE, reply_to=topic_header(501)),
         make_message(FORUM, 520, "", sender=BOT, minutes=20, media=VOICE, reply_to=topic_header(501)),
         make_message(FORUM, 521, "", sender=ALICE, minutes=21, media=VOICE, reply_to=topic_header(501)),

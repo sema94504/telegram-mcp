@@ -405,6 +405,7 @@ class FakeTelegramClient:
         self.cached: set[int] = set(self.chats)
         self.filter_from_fails = True
         self.filter_from_error: BaseException = errors.InputFilterInvalidError(request=None)
+        self.search_page_cap: int | None = None
         self.requests: list[Any] = []
         self.drafts: dict[int, tuple[str, list[Any], int | None]] = {}
         self.undeletable: set[int] = set()
@@ -692,9 +693,8 @@ class FakeTelegramClient:
         if sender is not None and media is not None and self.filter_from_fails:
             raise self.filter_from_error
         found = []
+        count = 0
         for msg in sorted(chat.messages, key=lambda m: (m.date, m.id), reverse=True):
-            if request.offset_id and msg.id >= request.offset_id:
-                continue
             if request.top_msg_id is not None and not in_thread(msg, request.top_msg_id):
                 continue
             if request.q and request.q.lower() not in (getattr(msg, "message", None) or "").lower():
@@ -703,12 +703,15 @@ class FakeTelegramClient:
                 continue
             if sender is not None and msg.sender_id != sender:
                 continue
+            count += 1
+            if request.offset_id and msg.id >= request.offset_id:
+                continue
             if request.max_date is not None and past_max_date(msg.date, request.max_date, inclusive=not request.q):
                 continue
             found.append(msg)
         if request.min_date is not None:
             found = live_min_date(found, wire_date(request.min_date))
-        found = found[: request.limit]
+        found = found[: min(request.limit, self.search_page_cap or request.limit)]
         users = {m._sender.id: m._sender for m in found if isinstance(m._sender, types.User)}
         copies = []
         for msg in found:
@@ -716,7 +719,7 @@ class FakeTelegramClient:
             clone._sender = None
             clone._chat = None
             copies.append(clone)
-        return SimpleNamespace(messages=copies, users=list(users.values()), chats=[chat.entity])
+        return SimpleNamespace(messages=copies, users=list(users.values()), chats=[chat.entity], count=count)
 
     async def start(self, *args: Any, **kwargs: Any) -> None:
         self._record("start")

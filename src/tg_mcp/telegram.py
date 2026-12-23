@@ -794,7 +794,7 @@ class TelegramGateway:
         max_date: datetime | None,
         media: type | None,
     ) -> tuple[list[Any], ScanCap | None]:
-        async def fetch(page: int, sender: Any, offset_id: int) -> list[Any]:
+        async def fetch(page: int, sender: Any, offset_id: int) -> tuple[list[Any], int | None]:
             result = await self._client(
                 functions.messages.SearchRequest(
                     peer=entity,
@@ -816,7 +816,7 @@ class TelegramGateway:
             for message in result.messages:
                 message._sender = by_id.get(message.sender_id)
                 message._chat = entity
-            return list(result.messages)
+            return list(result.messages), getattr(result, "count", None)
 
         async def scan(page: int, sender: Any) -> tuple[list[Any], bool]:
             fetched: list[Any] = []
@@ -829,11 +829,18 @@ class TelegramGateway:
                     more = True
                     break
                 wanted = min(max(missing, THREAD_PAGE_FLOOR) if fetched else missing, room)
-                batch = await fetch(wanted, sender, offset_id)
-                fetched += batch
-                if len(batch) < wanted:
+                batch, count = await fetch(wanted, sender, offset_id)
+                if not batch:
                     break
-                offset_id = min(m.id for m in batch)
+                oldest_id = min(m.id for m in batch)
+                if offset_id and oldest_id >= offset_id:
+                    logger.warning("telegram op=search: the next page is not older, stopping")
+                    more = True
+                    break
+                fetched += batch
+                offset_id = oldest_id
+                if count is None or len(fetched) >= count:
+                    break
             found = [m for m in fetched if in_dates(m, min_date, max_date)]
             return found[:page], more or len(found) > page
 
