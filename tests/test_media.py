@@ -145,6 +145,31 @@ async def test_unsupported_media_is_a_clear_error(media: Any, pattern: str) -> N
         await media_harness(media).call("get_media", chat_id=DEV_ID, message_id=1)
 
 
+@pytest.mark.parametrize(
+    ("media", "env"),
+    [
+        (STICKER, {}),
+        (document(types.DocumentAttributeVideo(duration=5, w=10, h=10), mime="video/mp4"), {}),
+        (document(types.DocumentAttributeFilename(file_name="a.zip"), mime="application/zip"), {}),
+        (PDF, {"MEDIA_MAX_BYTES": 1000}),
+        (photo_media(), {"MEDIA_MAX_BYTES": 1000}),
+        (document(mime="image/jpeg", size=3_000_000), {}),
+    ],
+)
+async def test_refused_file_is_offered_as_a_link(media: Any, env: dict[str, Any]) -> None:
+    h = media_harness(media, **env)
+    with pytest.raises(ToolError, match="get_file_link"):
+        await h.call("get_media", chat_id=DEV_ID, message_id=1)
+    assert (await h.call("get_file_link", chat_id=DEV_ID, message_id=1))["url"]
+
+
+@pytest.mark.parametrize("media", [GEO, None, types.MessageMediaPhoto(photo=types.PhotoEmpty(id=1))])
+async def test_media_without_a_file_is_not_offered_as_a_link(media: Any) -> None:
+    with pytest.raises(ToolError) as excinfo:
+        await media_harness(media).call("get_media", chat_id=DEV_ID, message_id=1)
+    assert "get_file_link" not in str(excinfo.value)
+
+
 async def test_missing_message_is_a_clear_error() -> None:
     with pytest.raises(ToolError, match="не найдено"):
         await media_harness(PDF).call("get_media", chat_id=DEV_ID, message_id=99)

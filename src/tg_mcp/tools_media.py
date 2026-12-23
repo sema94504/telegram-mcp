@@ -8,6 +8,7 @@ from pydantic import Field
 from telethon.tl import types
 
 from tg_mcp.config import Settings
+from tg_mcp.files import media_file
 from tg_mcp.limits import Budget, to_json
 from tg_mcp.media import (
     PDF_MAX_PAGES,
@@ -30,6 +31,7 @@ from tg_mcp.tool_runtime import CHAT_ID_HELP, READ_ONLY, check_message_id, execu
 IMAGE_FORMATS = {"image/jpeg": "jpeg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
 MESSAGE_ID_HELP = "id сообщения с вложением из get_messages или search_messages"
 UNSUPPORTED = "Тип медиа {kind} не поддерживается: доступны фото, голосовые, кружки, PDF и текстовые файлы"
+LINK_HINT = ". Файл целиком: get_file_link"
 PDF_ERROR = "Не удалось прочитать PDF: файл повреждён или защищён паролем"
 NO_TEXT_LAYER = "в PDF нет текстового слоя (скан): текст извлечь нельзя"
 PDF_TOO_HEAVY = "PDF не удалось разобрать: превышен предел памяти или процессора для разбора"
@@ -47,6 +49,10 @@ def _image_size(document: types.Document) -> dict[str, Any]:
         if isinstance(attr, types.DocumentAttributeImageSize):
             return {"width": attr.w, "height": attr.h}
     return {"width": None, "height": None}
+
+
+def _unsupported(message: Any, kind: str) -> ToolError:
+    return ToolError(UNSUPPORTED.format(kind=kind) + (LINK_HINT if media_file(message) else ""))
 
 
 def _release_pdf_slot(slots: asyncio.Semaphore, job: asyncio.Future[PdfText]) -> None:
@@ -71,7 +77,7 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
 
     async def download_file(message: Any, document: types.Document) -> bytes:
         if document.size > file_limit:
-            raise ToolError(f"Файл {document.size} байт больше MEDIA_MAX_BYTES={file_limit}")
+            raise ToolError(f"Файл {document.size} байт больше MEDIA_MAX_BYTES={file_limit}{LINK_HINT}")
         return await gateway.download(message)
 
     async def photo(message: Any) -> Fetched:
@@ -81,7 +87,7 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             smallest = smallest_photo_bytes(sizes)
             if smallest is None:
                 raise ToolError("У фото нет размеров, пригодных для скачивания")
-            raise ToolError(f"Фото: наименьший вариант {smallest} байт больше {limit_name}={image_limit}")
+            raise ToolError(f"Фото: наименьший вариант {smallest} байт больше {limit_name}={image_limit}{LINK_HINT}")
         data = await gateway.download(message, thumb=size.type)
         return data, "jpeg", {"width": size.w, "height": size.h}
 
@@ -94,7 +100,8 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
         size = pick_photo_size(previews, image_limit)
         if size is None:
             raise ToolError(
-                f"Картинка {document.size} байт больше {limit_name}={image_limit}, подходящего превью у Telegram нет"
+                f"Картинка {document.size} байт больше {limit_name}={image_limit}, "
+                f"подходящего превью у Telegram нет{LINK_HINT}"
             )
         data = await gateway.download(message, thumb=size.type)
         return data, "jpeg", {"mime_type": document.mime_type, "width": size.w, "height": size.h, "preview": True}
@@ -150,7 +157,7 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
     ) -> dict[str, Any]:
         file_type = _file_type(document, info.get("file_name"))
         if file_type is None:
-            raise ToolError(UNSUPPORTED.format(kind=info["type"]))
+            raise _unsupported(message, info["type"])
         fields["kind"] = file_type
         data = await download_file(message, document)
         fields["bytes"] = len(data)
@@ -206,7 +213,7 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             elif isinstance(document, types.Document) and kind == "document":
                 return [to_json(await document_file(entity, message, document, info, fields))], 1
             else:
-                raise ToolError(UNSUPPORTED.format(kind=kind))
+                raise _unsupported(message, kind)
             fields["bytes"] = len(data)
             meta = {"chat": chat_ref(entity), "message_id": message_id, "type": kind, **details, "bytes": len(data)}
             return [to_json(meta), Image(data=data, format=image_format)], 1
@@ -228,7 +235,7 @@ def register_media_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             "Текстовые файлы (text/*, .txt, .md, .csv, .json, .log) - текст в UTF-8, битые байты заменены. "
             "Длинный текст обрезается по пределу ответа (truncated: true, у текстового файла text_length - "
             f"полная длина). Файлы больше {file_limit} байт не скачиваются. "
-            "Остальные типы медиа пока не поддерживаются."
+            "Остальные типы и файлы больше предела - по ссылке: get_file_link."
         ),
         annotations=READ_ONLY,
         structured_output=False,

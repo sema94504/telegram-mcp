@@ -5,7 +5,7 @@ import logging
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -19,6 +19,7 @@ from tg_mcp.limits import MAX_LIMIT, MAX_PARTICIPANTS
 
 if TYPE_CHECKING:
     from tg_mcp.config import Settings
+    from tg_mcp.files import MediaFile
 
 T = TypeVar("T")
 
@@ -28,6 +29,7 @@ STARTUP_TIMEOUT = 45.0
 RECONNECT_TIMEOUT = 20.0
 REQUEST_TIMEOUT = 30.0
 DOWNLOAD_TIMEOUT = 120.0
+PART_SIZE = 512 * 1024
 DIALOG_SCAN_TIMEOUT_FACTOR = 3
 SOFT_DEADLINE_MARGIN = 5.0
 DIALOG_REFRESH_INTERVAL = 60.0
@@ -53,6 +55,13 @@ SESSION_ERRORS = (
     errors.SessionExpiredError,
     errors.UserDeactivatedError,
     errors.UserDeactivatedBanError,
+)
+
+STALE_REFERENCE_ERRORS = (
+    errors.FileReferenceExpiredError,
+    errors.FileReferenceInvalidError,
+    errors.FileReferenceEmptyError,
+    errors.FilerefUpgradeNeededError,
 )
 
 MEDIA_FILTERS: dict[str, type] = {
@@ -148,6 +157,11 @@ class SendUnconfirmed(GatewayError):
 class DownloadFailed(GatewayError):
     def __init__(self, message_id: int) -> None:
         super().__init__(f"Telegram не отдал файл сообщения {message_id}: повторите вызов")
+
+
+class DownloadIncomplete(GatewayError):
+    def __init__(self) -> None:
+        super().__init__("Telegram отдал файл не целиком")
 
 
 class TranscriptionUnavailable(GatewayError):
@@ -463,7 +477,13 @@ class TelegramGateway:
             raise TelegramServerError() from None
 
     async def _run(
-        self, op: str, factory: Callable[[], Awaitable[T]], *, scan: bool = False, timeout: float | None = None
+        self,
+        op: str,
+        factory: Callable[[], Awaitable[T]],
+        *,
+        scan: bool = False,
+        timeout: float | None = None,
+        queued: bool = True,
     ) -> T:
         budget = _call_budget.get() or CallBudget(float(self._flood_wait_max))
         if timeout is None:
@@ -472,7 +492,7 @@ class TelegramGateway:
         self._check_session()
         while True:
             try:
-                async with self._semaphore:
+                async with self._semaphore if queued else nullcontext():
                     self._check_session()
                     try:
                         await self._ensure_connected()
@@ -704,6 +724,60 @@ class TelegramGateway:
         if not data:
             raise DownloadFailed(message.id)
         return data
+
+    @staticmethod
+    async def _close_parts(parts: Any) -> None:
+        async def close() -> None:
+            try:
+                await parts.close()
+            except Exception as exc:
+                logger.warning("telegram op=download_part: close failed (%s)", type(exc).__name__)
+
+        await asyncio.shield(close())
+
+    async def stream(
+        self, file: MediaFile, offset: int, length: int, reload: Callable[[], Awaitable[MediaFile]]
+    ) -> AsyncIterator[bytes]:
+        skip = offset % PART_SIZE
+        position = offset - skip
+        left = length
+        parts: Any = None
+        reloaded = False
+
+        async def next_part() -> bytes:
+            nonlocal parts
+            if parts is None:
+                parts = self._client.iter_download(
+                    file.location, offset=position, request_size=PART_SIZE, dc_id=file.dc_id
+                )
+            try:
+                return await anext(parts, b"")
+            except BaseException:
+                broken, parts = parts, None
+                await self._close_parts(broken)
+                raise
+
+        try:
+            while left > 0:
+                try:
+                    part = await self._run("download_part", next_part, queued=False)
+                except STALE_REFERENCE_ERRORS:
+                    if reloaded:
+                        raise
+                    reloaded = True
+                    file = await reload()
+                    continue
+                reloaded = False
+                chunk = part[skip : skip + left]
+                if not chunk or (len(part) < PART_SIZE and len(chunk) < left):
+                    raise DownloadIncomplete()
+                position += len(part)
+                left -= len(chunk)
+                skip = 0
+                yield chunk
+        finally:
+            if parts is not None:
+                await self._close_parts(parts)
 
     async def _transcribe_once(self, entity: Any, message_id: int) -> Any:
         request = functions.messages.TranscribeAudioRequest(peer=entity, msg_id=message_id)

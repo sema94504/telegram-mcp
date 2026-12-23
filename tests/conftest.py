@@ -21,6 +21,7 @@ from telethon.tl.custom import Dialog
 
 from tg_mcp.app import Application, build_app, build_mcp
 from tg_mcp.config import Settings, load_settings
+from tg_mcp.files import FileLinks
 from tg_mcp.telegram import TelegramGateway
 
 SECRET = "s3cret-path-0123456789-abcdefghijklmnop"
@@ -388,6 +389,29 @@ def discussion_chats(channel: Any = BLOG) -> list[FakeChat]:
     ]
 
 
+@dataclass
+class FakeDownload:
+    client: FakeTelegramClient
+    location: Any
+    offset: int
+    request_size: int
+    finished: bool = False
+    closed: bool = False
+
+    async def __anext__(self) -> bytes:
+        assert not self.closed
+        if self.finished:
+            raise StopAsyncIteration
+        part = await self.client.file_part(self.location, self.offset, self.request_size)
+        self.offset += self.request_size
+        self.finished = len(part) < self.request_size
+        return part
+
+    async def close(self) -> None:
+        assert not self.closed
+        self.closed = True
+
+
 class FakeTelegramClient:
     def __init__(self, chats: list[FakeChat] | None = None, *, authorized: bool = True) -> None:
         self.chats = {c.peer_id: c for c in (chats if chats is not None else default_chats())}
@@ -410,6 +434,10 @@ class FakeTelegramClient:
         self.requests: list[Any] = []
         self.drafts: dict[int, tuple[str, list[Any], int | None]] = {}
         self.undeletable: set[int] = set()
+        self.file_data: dict[int, bytes] = {}
+        self.file_references: dict[int, bytes] = {}
+        self.part_errors: dict[int, list[BaseException]] = {}
+        self.downloads: list[FakeDownload] = []
 
     def _record(self, name: str, **kwargs: Any) -> None:
         self.calls.append((name, kwargs))
@@ -598,6 +626,25 @@ class FakeTelegramClient:
         self._record("download_media", peer=peer, msg_id=message.id, thumb=thumb)
         await self._enter("download_media", peer)
         return self.chats[peer].files.get(message.id)
+
+    def iter_download(self, file: Any, *, offset: int, request_size: int, dc_id: int) -> FakeDownload:
+        assert request_size == 512 * 1024
+        assert offset % request_size == 0
+        self._record("iter_download", file_id=file.id, offset=offset, dc_id=dc_id)
+        self.downloads.append(FakeDownload(self, file, offset, request_size))
+        return self.downloads[-1]
+
+    async def file_part(self, location: Any, offset: int, limit: int) -> bytes:
+        self._record("GetFileRequest", offset=offset)
+        await self._enter("GetFileRequest")
+        if self.part_errors.get(offset):
+            raise self.part_errors[offset].pop(0)
+        if location.file_reference != self.file_references.get(location.id, b""):
+            raise errors.FileReferenceExpiredError(request=None)
+        return self.file_data[location.id][offset : offset + limit]
+
+    def part_offsets(self) -> list[int]:
+        return [kwargs["offset"] for name, kwargs in self.calls if name == "GetFileRequest"]
 
     async def get_participants(self, entity: Any, limit: int | None = None) -> Any:
         peer = utils.get_peer_id(entity)
@@ -836,6 +883,14 @@ def make_settings(**overrides: Any) -> Settings:
     return load_settings(make_env(**overrides))
 
 
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 class SleepRecorder:
     def __init__(self) -> None:
         self.calls: list[float] = []
@@ -850,6 +905,7 @@ class Harness:
     client: FakeTelegramClient
     gateway: TelegramGateway
     sleep: SleepRecorder
+    links: FileLinks
     mcp: Any = field(default=None)
 
     async def call(self, tool: str, **arguments: Any) -> dict[str, Any]:
@@ -873,6 +929,7 @@ def make_harness(
     tool_timeout: float | None = None,
     request_timeout: float = 30.0,
     on_session_invalid: Callable[[str], Awaitable[None]] | None = None,
+    links: FileLinks | None = None,
     **env: Any,
 ) -> Harness:
     settings = make_settings(**env)
@@ -890,8 +947,8 @@ def make_harness(
         request_timeout=request_timeout,
         on_session_invalid=on_session_invalid,
     )
-    harness = Harness(settings, client, gateway, sleep)
-    harness.mcp = build_mcp(settings, gateway)
+    harness = Harness(settings, client, gateway, sleep, links or FileLinks())
+    harness.mcp = build_mcp(settings, gateway, harness.links)
     return harness
 
 

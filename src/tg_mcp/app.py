@@ -11,6 +11,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from tg_mcp import __version__
 from tg_mcp.auth import INTERNAL_MCP_PATH, build_guard
 from tg_mcp.config import Settings
+from tg_mcp.downloads import FileDownloads
+from tg_mcp.files import FileLinks
 from tg_mcp.limits import RateLimitMiddleware, TokenBucket
 from tg_mcp.telegram import TelegramGateway
 from tg_mcp.tools import INSTRUCTIONS, register_tools
@@ -52,27 +54,32 @@ class Application:
         await send({"type": "lifespan.shutdown.complete"})
 
 
-def build_mcp(settings: Settings, gateway: TelegramGateway) -> MCPServer:
+def build_mcp(settings: Settings, gateway: TelegramGateway, links: FileLinks) -> MCPServer:
     mcp = MCPServer(name="telegram", instructions=INSTRUCTIONS, version=__version__)
-    register_tools(mcp, gateway, settings)
+    register_tools(mcp, gateway, settings, links)
     return mcp
 
 
-def build_app(settings: Settings, gateway: TelegramGateway) -> Application:
-    mcp = build_mcp(settings, gateway)
+def build_app(settings: Settings, gateway: TelegramGateway, links: FileLinks | None = None) -> Application:
+    links = FileLinks() if links is None else links
+    mcp = build_mcp(settings, gateway, links)
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=list(settings.allowed_hosts),
+        allowed_origins=list(settings.allowed_origins),
+    )
     sdk_app = mcp.streamable_http_app(
         streamable_http_path=INTERNAL_MCP_PATH,
         stateless_http=True,
         json_response=True,
-        transport_security=TransportSecuritySettings(
-            enable_dns_rebinding_protection=True,
-            allowed_hosts=list(settings.allowed_hosts),
-            allowed_origins=list(settings.allowed_origins),
-        ),
+        transport_security=security,
         host=settings.host,
     )
     bucket = TokenBucket(settings.rate_limit_per_min) if settings.rate_limit_per_min > 0 else None
-    http_app = build_guard(settings, RateLimitMiddleware(sdk_app, bucket))
+    guard = build_guard(settings, RateLimitMiddleware(sdk_app, bucket))
+    http_app = FileDownloads(
+        guard, links, gateway, security=security, bucket=bucket, lookup_timeout=settings.tool_timeout
+    )
 
     @asynccontextmanager
     async def lifespan() -> AsyncIterator[None]:

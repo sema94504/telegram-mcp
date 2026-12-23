@@ -49,6 +49,7 @@ READ_TOOL_CALLS = [
     ("get_chat_info", {"chat_id": DEV_ID}),
     ("list_topics", {"chat_id": FORUM_ID}),
     ("get_media", {"chat_id": DEV_ID, "message_id": 103}),
+    ("get_file_link", {"chat_id": DEV_ID, "message_id": 103}),
 ]
 WRITE_TOOL_CALLS = [
     ("send_message", {"chat_id": ALICE_ID, "text": "ок"}),

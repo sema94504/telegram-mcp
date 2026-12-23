@@ -54,6 +54,7 @@ async def test_list_dialogs_query_and_cursor_stay_within_allowed(limited: Harnes
         ("get_chat_info", {}),
         ("list_topics", {}),
         ("get_media", {"message_id": 1}),
+        ("get_file_link", {"message_id": 1}),
         ("send_message", {"text": "привет"}),
         ("save_draft", {"text": "привет"}),
         ("edit_message", {"message_id": 1, "text": "привет"}),

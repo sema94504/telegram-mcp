@@ -94,12 +94,13 @@ async def test_full_mcp_cycle_on_secret_path() -> None:
         "get_chat_info",
         "list_topics",
         "get_media",
+        "get_file_link",
         "send_message",
         "save_draft",
         "edit_message",
         "delete_messages",
     }
-    assert len(tools) == 12
+    assert len(tools) == 13
     for tool in tools:
         annotations = tool["annotations"]
         writes = {"send_message", "save_draft", "edit_message", "delete_messages"}

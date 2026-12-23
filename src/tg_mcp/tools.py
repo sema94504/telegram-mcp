@@ -8,6 +8,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from tg_mcp.config import Settings
+from tg_mcp.files import FileLinks
 from tg_mcp.limits import (
     ENVELOPE_RESERVE,
     MAX_LIMIT,
@@ -48,6 +49,7 @@ from tg_mcp.tool_runtime import (
     invoke,
     parse_since,
 )
+from tg_mcp.tools_files import register_file_tools
 from tg_mcp.tools_media import register_media_tools
 from tg_mcp.tools_write import register_write_tools
 
@@ -56,6 +58,7 @@ INSTRUCTIONS = (
     "Сначала вызови list_dialogs (query - поиск чата по имени), чтобы узнать chat_id. "
     "Сообщения возвращаются от новых к старым; следующую страницу get_messages запрашивай с offset_id=next_offset_id. "
     "Чтение не помечает сообщения прочитанными. "
+    "Вложение прямо в ответе даёт get_media, файл любого типа и размера по временной ссылке - get_file_link. "
     "send_message, save_draft, edit_message и delete_messages действуют от имени пользователя: "
     "вызывай их только по его явной просьбе. Править и удалять можно только свои сообщения."
 )
@@ -111,7 +114,7 @@ def _outward(count: int, pivot: int) -> list[int]:
     return sorted(range(count), key=lambda i: (i - pivot, 0) if i >= pivot else (pivot - 1 - i, 1))
 
 
-def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings) -> None:
+def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings, links: FileLinks) -> None:
     max_text = settings.max_text_chars
     max_response = settings.max_response_chars
     timeout = settings.tool_timeout
@@ -595,4 +598,5 @@ def register_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Settings)
     for fn, title, description, annotations in tools:
         mcp.add_tool(fn, title=title, description=description, annotations=annotations, structured_output=False)
     register_media_tools(mcp, gateway, settings)
+    register_file_tools(mcp, gateway, settings, links)
     register_write_tools(mcp, gateway, settings)
