@@ -405,6 +405,7 @@ class FakeTelegramClient:
         self.cached: set[int] = set(self.chats)
         self.filter_from_fails = True
         self.filter_from_error: BaseException = errors.InputFilterInvalidError(request=None)
+        self._sender = None
         self.search_page_cap: int | None = None
         self.requests: list[Any] = []
         self.drafts: dict[int, tuple[str, list[Any], int | None]] = {}

@@ -252,27 +252,36 @@ async def send_error(harness: Harness) -> str:
 
 
 @pytest.mark.parametrize(
-    ("timeouts", "error", "reason"),
+    ("error", "reason"),
     [
-        ({"request_timeout": 0.05}, None, "Telegram не ответил за 0.05 с"),
-        ({"tool_timeout": 0.05}, None, "Вызов не уложился в TOOL_TIMEOUT=0.05 с"),
-        ({}, ConnectionError(), "Связь с Telegram прервалась"),
-        ({}, errors.AuthKeyNotFound(), "Связь с Telegram прервалась"),
-        ({}, ValueError("Request was unsuccessful 5 time(s)"), "Сбой на стороне Telegram"),
+        (ConnectionError(), "Связь с Telegram прервалась"),
+        (errors.AuthKeyNotFound(), "Связь с Telegram прервалась"),
+        (ValueError("Request was unsuccessful 5 time(s)"), "Сбой на стороне Telegram"),
     ],
-    ids=["request_timeout", "tool_deadline", "connection_lost", "auth_key_not_found", "telegram_server_error"],
+    ids=["connection_lost", "auth_key_not_found", "telegram_server_error"],
 )
-async def test_send_failure_after_request_says_it_may_have_gone(
-    timeouts: dict[str, float], error: Exception | None, reason: str
-) -> None:
+async def test_send_failure_after_request_says_it_may_have_gone(error: Exception, reason: str) -> None:
     client = FakeTelegramClient()
-    if error is None:
-        client.hang.add("send_message")
-    else:
-        client.op_errors["send_message"] = error
-    harness = make_harness(client, **timeouts)
-    assert await send_error(harness) == f"{reason}: {MAY_HAVE_GONE}"
+    client.op_errors["send_message"] = error
+    assert await send_error(make_harness(client)) == f"{reason}: {MAY_HAVE_GONE}"
     assert client.write_calls() == ["send_message"]
+
+
+@pytest.mark.parametrize(
+    ("timeouts", "reason"),
+    [
+        ({"request_timeout": 0.05}, "Telegram не ответил за 0.05 с"),
+        ({"tool_timeout": 0.05}, "Вызов не уложился в TOOL_TIMEOUT=0.05 с"),
+    ],
+    ids=["request_timeout", "tool_deadline"],
+)
+async def test_send_timeout_after_request_says_it_may_still_arrive(timeouts: dict[str, float], reason: str) -> None:
+    client = FakeTelegramClient()
+    client.hang.add("send_message")
+    harness = make_harness(client, **timeouts)
+    assert await send_error(harness) == f"{reason}: {MAY_HAVE_GONE}. Оно может появиться и позже"
+    assert client.write_calls() == ["send_message"]
+    assert client.forbidden_calls() == []
 
 
 def type_not_found() -> Exception:

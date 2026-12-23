@@ -140,8 +140,9 @@ class MessageNotFound(GatewayError):
 
 
 class SendUnconfirmed(GatewayError):
-    def __init__(self, reason: str = "Telegram не подтвердил отправку") -> None:
-        super().__init__(f"{reason}: сообщение могло уйти, проверьте get_messages перед повтором")
+    def __init__(self, reason: str = "Telegram не подтвердил отправку", *, late: bool = False) -> None:
+        later = ". Оно может появиться и позже" if late else ""
+        super().__init__(f"{reason}: сообщение могло уйти, проверьте get_messages перед повтором{later}")
 
 
 class DownloadFailed(GatewayError):
@@ -214,6 +215,18 @@ def sent_by(message: Any, from_user: int | Literal["me"], self_id: int) -> bool:
 def _dialog_matches(dialog: Any, needle: str) -> bool:
     names = (dialog.name, getattr(dialog.entity, "username", None))
     return any(needle in name.casefold() for name in names if name)
+
+
+def drop_cancelled_requests(client: Any) -> None:
+    try:
+        pending, queue = client._sender._pending_state, client._sender._send_queue._deque
+    except AttributeError:
+        return
+    for msg_id in [msg_id for msg_id, state in pending.items() if state.future.cancelled()]:
+        del pending[msg_id]
+    waiting = [state for state in queue if not state.future.cancelled()]
+    queue.clear()
+    queue.extend(waiting)
 
 
 def create_client(settings: Settings) -> TelegramClient:
@@ -332,7 +345,7 @@ class TelegramGateway:
         except TimeoutError:
             if not budget.send_issued:
                 raise
-            raise SendUnconfirmed(f"Вызов не уложился в TOOL_TIMEOUT={timeout:g} с") from None
+            raise SendUnconfirmed(f"Вызов не уложился в TOOL_TIMEOUT={timeout:g} с", late=True) from None
         finally:
             _call_budget.reset(token)
 
@@ -636,11 +649,14 @@ class TelegramGateway:
             except (errors.FloodError, *SESSION_ERRORS):
                 budget.send_issued = False
                 raise
+            except asyncio.CancelledError:
+                drop_cancelled_requests(self._client)
+                raise
 
         try:
             sent = await self._run("send_message", request)
         except RequestTimeout as exc:
-            raise SendUnconfirmed(f"Telegram не ответил за {exc.seconds:g} с") from None
+            raise SendUnconfirmed(f"Telegram не ответил за {exc.seconds:g} с", late=True) from None
         except TelegramUnavailable as exc:
             if not budget.send_issued:
                 raise
