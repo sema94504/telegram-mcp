@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import copy
 import re
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
-from telethon import utils
+from telethon import helpers, utils
 from telethon.extensions import markdown
 from telethon.tl import types
 
@@ -14,9 +15,11 @@ if TYPE_CHECKING:
     from tg_mcp.telegram import ThreadRef
 
 _CAMEL_RE = re.compile(r"(?<!^)(?=[A-Z])")
-_LINK_RE = re.compile(r"\[[^\]]*\]\([^)\s]+\)")
+_URL = r"(?:[^()\s]|\((?:[^()\s]|\([^()\s]*\))*\))*"
+_LINK_RE = re.compile(rf"\[([^\]]*)\]\(({_URL}|[^)]*)\)")
+_CUT_LINK_RE = re.compile(rf"\[[^\]]*\]\((?:{_URL}|[^)\s]+)\)")
 
-KEPT_ENTITIES = (
+MARKDOWN_ENTITIES = (
     types.MessageEntityBold,
     types.MessageEntityItalic,
     types.MessageEntityStrike,
@@ -24,6 +27,9 @@ KEPT_ENTITIES = (
     types.MessageEntityPre,
     types.MessageEntityTextUrl,
     types.MessageEntityMentionName,
+)
+KEPT_ENTITIES = (
+    *MARKDOWN_ENTITIES,
     types.MessageEntityUrl,
     types.MessageEntityMention,
     types.MessageEntityHashtag,
@@ -61,6 +67,32 @@ def render_text(message: Any) -> str:
     return markdown.unparse(message.message or "", message.entities or [])
 
 
+def parse_text(text: str) -> tuple[str, list[Any]]:
+    return markdown.parse(text, url_re=_LINK_RE)
+
+
+def _formatting(text: str, entities: list[Any]) -> tuple[str, dict[Any, set[int]]]:
+    spans = [copy.copy(e) for e in entities if isinstance(e, MARKDOWN_ENTITIES)]
+    body = helpers.strip_text(helpers.add_surrogate(text), spans)
+    marks: dict[Any, set[int]] = {}
+    for span in spans:
+        if isinstance(span, types.MessageEntityMentionName):
+            mark: Any = f"tg://user?id={span.user_id}"
+        else:
+            mark = getattr(span, "url", type(span))
+        marks.setdefault(mark, set()).update(range(span.offset, span.offset + span.length))
+    return body, marks
+
+
+def has_markdown(message: Any) -> bool:
+    return any(isinstance(e, MARKDOWN_ENTITIES) for e in message.entities or [])
+
+
+def survives_markdown(message: Any) -> bool:
+    original = _formatting(message.message or "", message.entities or [])
+    return _formatting(*parse_text(render_text(message))) == original
+
+
 def lost_formatting(message: Any) -> list[str]:
     names: list[str] = []
     for entity in message.entities or []:
@@ -78,7 +110,7 @@ def lost_formatting(message: Any) -> list[str]:
 def cut_markdown(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
         return text
-    for match in _LINK_RE.finditer(text):
+    for match in _CUT_LINK_RE.finditer(text):
         if match.start() < max_chars < match.end():
             return text[: match.start()]
     return text[:max_chars]

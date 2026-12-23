@@ -547,6 +547,126 @@ async def test_edit_refuses_formatting_markdown_would_lose(fmt: str) -> None:
     assert (secret.message, secret.entities) == ("секрет и цитата x", entities)
 
 
+WIKI = "https://ru.wikipedia.org/wiki/Python_(язык)"
+
+
+def own_chat(text: str, entities: list[Any]) -> Harness:
+    message = make_message(ALICE, 1, text, sender=ME, out=True, entities=entities)
+    return make_harness(FakeTelegramClient([FakeChat(ALICE, [message])]))
+
+
+async def shown_text(harness: Harness) -> str:
+    return (await harness.call("get_messages", chat_id=ALICE_ID))["messages"][0]["text"]
+
+
+PLAIN_HINT = 'передайте текст с format="plain"'
+CLIENT_HINT = "измените его в клиенте Telegram"
+
+
+@pytest.mark.parametrize(
+    ("text", "entities", "hint"),
+    [
+        ("Правь __init__.py", [], PLAIN_HINT),
+        ("https://ex.com/a__b__c", [types.MessageEntityUrl(0, 22)], PLAIN_HINT),
+        ("пример: [a](https://e.x)", [], PLAIN_HINT),
+        ("[BUG-1] починил", [types.MessageEntityTextUrl(0, 15, "https://e.x")], CLIENT_HINT),
+        (
+            "статья",
+            [types.MessageEntityTextUrl(0, 6, "https://e.x"), types.MessageEntityBold(0, 6)],
+            CLIENT_HINT,
+        ),
+        ("статья", [types.MessageEntityTextUrl(0, 6, "https://e.x/a)b")], CLIENT_HINT),
+        ("a**b", [types.MessageEntityCode(0, 1), types.MessageEntityBold(3, 1)], CLIENT_HINT),
+    ],
+    ids=[
+        "literal_underscores",
+        "underscores_in_url",
+        "literal_link",
+        "brackets_in_link_text",
+        "bold_inside_link",
+        "closing_parenthesis_in_url",
+        "literal_asterisks_before_bold",
+    ],
+)
+async def test_edit_refuses_text_that_markdown_reads_differently(text: str, entities: list[Any], hint: str) -> None:
+    harness = own_chat(text, entities)
+    with pytest.raises(ToolError, match=f"Сообщение 1 нельзя изменить.*{hint}"):
+        await harness.call("edit_message", chat_id=ALICE_ID, message_id=1, text=await shown_text(harness))
+    assert harness.client.write_calls() == []
+    message = harness.client.chats[ALICE_ID].messages[0]
+    assert (message.message, message.entities) == (text, entities)
+
+
+async def test_edit_plain_changes_text_that_markdown_reads_differently() -> None:
+    harness = own_chat("Правь __init__.py", [])
+    await harness.call("edit_message", chat_id=ALICE_ID, message_id=1, text="Правь __main__.py", format="plain")
+    message = harness.client.chats[ALICE_ID].messages[0]
+    assert (message.message, message.entities) == ("Правь __main__.py", [])
+
+
+@pytest.mark.parametrize(
+    ("text", "entities"),
+    [
+        ("статья тут", [types.MessageEntityTextUrl(0, 6, WIKI)]),
+        ("статья", [types.MessageEntityTextUrl(0, 6, "https://e.x/a(b")]),
+        ("Alice", [types.MessageEntityMentionName(0, 5, ALICE.id)]),
+        (
+            "@nick #tag $USD /go a@b.cd https://e.x",
+            [
+                types.MessageEntityMention(0, 5),
+                types.MessageEntityHashtag(6, 4),
+                types.MessageEntityCashtag(11, 4),
+                types.MessageEntityBotCommand(16, 3),
+                types.MessageEntityEmail(20, 6),
+                types.MessageEntityUrl(27, 11),
+            ],
+        ),
+        ("  жирный \n", [types.MessageEntityBold(1, 9)]),
+        ("abcdef", [types.MessageEntityBold(0, 3), types.MessageEntityBold(3, 3)]),
+        ("abcdef", [types.MessageEntityItalic(2, 2), types.MessageEntityBold(0, 6)]),
+        ("abcdef", [types.MessageEntityBold(0, 6), types.MessageEntityItalic(0, 6)]),
+        ("abcdef", [types.MessageEntityBold(0, 4), types.MessageEntityItalic(2, 4)]),
+        ("статья", [types.MessageEntityBold(0, 6), types.MessageEntityTextUrl(0, 6, "https://e.x")]),
+        ("😀 x = a**b", [types.MessageEntityCode(3, 8), types.MessageEntityBold(0, 2)]),
+    ],
+    ids=[
+        "parentheses_in_url",
+        "unbalanced_parenthesis_in_url",
+        "mention_by_name",
+        "detected_by_telegram",
+        "trimmed_whitespace",
+        "adjacent",
+        "nested_listed_first",
+        "same_span",
+        "overlapping",
+        "bold_around_link",
+        "code_after_emoji",
+    ],
+)
+async def test_edit_accepts_text_that_markdown_gives_back(text: str, entities: list[Any]) -> None:
+    harness = own_chat(text, entities)
+    await harness.call("edit_message", chat_id=ALICE_ID, message_id=1, text=await shown_text(harness))
+    assert harness.client.write_calls() == ["edit_message"]
+    message = harness.client.chats[ALICE_ID].messages[0]
+    assert message.message == text.strip()
+    urls = [e.url for e in entities if isinstance(e, types.MessageEntityTextUrl)]
+    assert [e.url for e in message.entities if isinstance(e, types.MessageEntityTextUrl)] == urls
+
+
+@pytest.mark.parametrize("tool", ["send_message", "save_draft", "edit_message"])
+@pytest.mark.parametrize(
+    "url",
+    [WIKI, "https://a/b_(c)", "https://a/(b)/c_(d_(e))?x=(1)", "https://a/b(c"],
+    ids=["wiki", "at_the_end", "nested", "unbalanced"],
+)
+async def test_link_with_parentheses_survives(full: Harness, tool: str, url: str) -> None:
+    extra = {"message_id": 2} if tool == "edit_message" else {}
+    await full.call(tool, chat_id=ALICE_ID, text=f"([x]({url}) и [y](https://e.x)) (z)", **extra)
+    text, entities = stored(full, tool)
+    assert text == "(x и y) (z)"
+    assert [e.url for e in entities] == [url, "https://e.x"]
+
+
 async def test_edit_refuses_message_whose_text_was_seen_truncated() -> None:
     bold = types.MessageEntityBold(offset=0, length=98)
     long = make_message(ALICE, 1, "я" * 98, sender=ME, out=True, entities=[bold])

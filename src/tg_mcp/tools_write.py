@@ -5,12 +5,19 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
-from telethon.extensions import markdown
 from telethon.tl import types
 
 from tg_mcp.config import Settings
 from tg_mcp.limits import MAX_DELETE_IDS, MAX_MESSAGE_CHARS
-from tg_mcp.serializers import chat_ref, lost_formatting, render_text, write_result
+from tg_mcp.serializers import (
+    chat_ref,
+    has_markdown,
+    lost_formatting,
+    parse_text,
+    render_text,
+    survives_markdown,
+    write_result,
+)
 from tg_mcp.telegram import TelegramGateway
 from tg_mcp.tool_runtime import CHAT_ID_HELP, Payload, check_message_id, invoke
 
@@ -60,7 +67,7 @@ def own_message_reason(message: Any, chat: Any) -> str | None:
 
 def prepare_text(text: str, fmt: str) -> tuple[str, list[Any]]:
     if fmt == "markdown":
-        body, entities = markdown.parse(text)
+        body, entities = parse_text(text)
     else:
         body, entities = text, []
     if len(body) > MAX_MESSAGE_CHARS:
@@ -174,6 +181,12 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
                     f"Текст сообщения {message_id} длиннее MAX_TEXT_CHARS={max_text}: Claude видел его обрезанным, "
                     "правка потеряла бы конец. Увеличьте MAX_TEXT_CHARS"
                 )
+            if format == "markdown" and not survives_markdown(message):
+                way = "измените его в клиенте Telegram" if has_markdown(message) else 'передайте текст с format="plain"'
+                raise ToolError(
+                    f"Сообщение {message_id} нельзя изменить с разметкой: она читает его текст иначе, "
+                    f"и правка исказила бы текст или ссылки; {way}"
+                )
             preview = isinstance(message.media, types.MessageMediaWebPage)
             edited = await gateway.edit(entity, message.id, body, entities, link_preview=preview)
             result = write_result(message if edited is None else edited, entity)
@@ -260,6 +273,8 @@ def register_write_tools(mcp: MCPServer, gateway: TelegramGateway, settings: Set
             "текст с text_truncated неполный, им не править. "
             "Сообщение со спойлером, цитатой, подчёркиванием, кастомными эмодзи или языком у блока кода не правится: "
             "разметка их не передаёт, и ошибка перечисляет, что правка убрала бы. "
+            "Сообщение, текст которого разметка читает иначе (например __init__.py), с format=markdown не правится: "
+            "ошибка советует format=plain или клиент Telegram. "
             "Если Telegram уже не даёт править старое сообщение, ошибка содержит его код "
             "(например MessageEditTimeExpiredError). Ответ: edited - id, date и link сообщения.",
             DESTRUCTIVE,

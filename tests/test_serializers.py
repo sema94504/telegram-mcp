@@ -60,6 +60,10 @@ def test_truncation_counts_rendered_text_and_does_not_split_link() -> None:
         ("ab [cd](https://e/x) tail", 5, "ab "),
         ("ab [cd](https://e/x) tail", 20, "ab [cd](https://e/x)"),
         ("see [line1\nline2](https://e/x) tail", 10, "see "),
+        ("ab [cd](https://e/x_(y)) tail", 23, "ab "),
+        ("ab [cd](https://e/x_(y)) tail", 24, "ab [cd](https://e/x_(y))"),
+        ("ab [cd](https://e/x(y) tail", 12, "ab "),
+        ("ab [cd](не ссылка) tail", 12, "ab [cd](не с"),
     ],
 )
 def test_cut_markdown_cuts_before_split_link(text: str, max_chars: int, expected: str) -> None:
